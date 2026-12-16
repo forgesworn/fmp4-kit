@@ -21,33 +21,56 @@ pub struct Avc<'a> {
     pub pps: &'a [u8],
 }
 
-/// AAC-LC configuration with 1024 frames per access unit.
+const RATES: [u32; 13] = [
+    96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350,
+];
+
+/// AAC signalling for an indexed sampling frequency.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Aac {
     rate: u32,
     channels: u8,
+    object_type: u8,
     index: u8,
 }
 
 impl Aac {
-    /// Accept indexed AAC rates from 7350 to 64000 Hz and mono or stereo.
+    /// AAC-LC at 7350 to 64000 Hz, mono or stereo.
     pub fn new(rate: u32, channels: u8) -> Result<Self, Error> {
-        let rates = [
-            64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350,
-        ];
-        let index = rates.iter().position(|&r| r == rate).ok_or(Error::Config)? as u8 + 2;
-        if !(1..=2).contains(&channels) {
+        if rate > 64000 || !(1..=2).contains(&channels) {
             return Err(Error::Config);
         }
+        let index = RATES.iter().position(|&r| r == rate).ok_or(Error::Config)?;
+        Self::from_indexed(2, index as u8, channels)
+    }
+
+    /// Pass through the fields of a two-byte AudioSpecificConfig.
+    /// Checks field widths and rejects escape codes. The caller is responsible
+    /// for codec support and any in-band channel signalling (configuration 0).
+    /// Above 65535 Hz the legacy 16.16 sample entry saturates. The track clock
+    /// and decoder configuration retain the exact rate.
+    pub fn from_indexed(object_type: u8, index: u8, channels: u8) -> Result<Self, Error> {
+        if !(1..=30).contains(&object_type) || channels > 15 {
+            return Err(Error::Config);
+        }
+        let rate = *RATES.get(usize::from(index)).ok_or(Error::Config)?;
         Ok(Self {
             rate,
             channels,
+            object_type,
             index,
         })
     }
 
+    /// Exact media clock for this sampling frequency index.
+    pub fn sample_rate(self) -> u32 {
+        self.rate
+    }
+
     fn config(self) -> u16 {
-        (2 << 11) | (u16::from(self.index) << 7) | (u16::from(self.channels) << 3)
+        (u16::from(self.object_type) << 11)
+            | (u16::from(self.index) << 7)
+            | (u16::from(self.channels) << 3)
     }
 }
 
@@ -253,7 +276,7 @@ impl<'a> Stream<'a> {
                 out.u16(u16::from(a.channels));
                 out.u16(16);
                 out.u32(0);
-                out.u32(a.rate << 16);
+                out.u32(a.rate.min(u32::from(u16::MAX)) << 16);
                 out.atom(b"esds", 39);
                 out.u32(0);
                 out.put(&[3, 25]); // ES descriptor
@@ -336,6 +359,7 @@ impl<'a> Init<'a> {
                     Some(Aac {
                         rate: 48000,
                         channels: 1,
+                        object_type: 2,
                         ..
                     })
                 ) {

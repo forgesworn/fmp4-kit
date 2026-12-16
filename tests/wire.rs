@@ -536,6 +536,64 @@ fn zero_payload_fragment_has_only_a_header() {
     assert_eq!(parts.chunks().next(), None);
 }
 
+#[cfg_attr(test, test)]
+fn explicit_empty_fragment() {
+    let f = Fragment::empty(123);
+    let mut dst = [0; 32];
+    assert_eq!(f.encoded_len(), dst.len());
+    assert_eq!(f.payloads().count(), 0);
+    let bytes = f.write_into(&mut dst).unwrap();
+    assert_eq!(word(bytes, 0), 24);
+    assert_eq!(word(bytes, 20), 123);
+    assert_eq!(&bytes[24..], b"\0\0\0\x08mdat");
+}
+
+#[cfg_attr(test, test)]
+fn indexed_passthrough_keeps_media_clock_and_config() {
+    for (object, index, channels) in [(0, 3, 1), (31, 3, 1), (2, 13, 1), (2, 3, 16)] {
+        assert_eq!(
+            Aac::from_indexed(object, index, channels),
+            Err(Error::Config)
+        );
+    }
+    assert_eq!(Aac::from_indexed(2, 3, 1), Aac::new(48000, 1));
+    for (object, index, channels, rate) in
+        [(1, 0, 6, 96000u32), (4, 1, 0, 88200), (30, 12, 15, 7350)]
+    {
+        let config = Aac::from_indexed(object, index, channels).unwrap();
+        assert_eq!(config.sample_rate(), rate);
+        let init = Init::new(
+            None,
+            Some(config),
+            Presentation::Recording { duration_ms: 0 },
+        )
+        .unwrap();
+        let mut space = [0; 1024];
+        let b = init.write_into(&mut space).unwrap();
+        let pos = |id: &[u8]| b.windows(4).position(|w| w == id).unwrap();
+        assert_eq!(word(b, pos(b"mdhd") + 24), rate);
+        assert_eq!(word(b, pos(b"mp4a") + 28), rate.min(65535) << 16);
+        let i = pos(b"esds") + 30;
+        assert_eq!(
+            &b[i..i + 2],
+            &[(object << 3) | (index >> 1), (index << 7) | (channels << 3)]
+        );
+    }
+    let other = Aac::from_indexed(1, 3, 1).unwrap();
+    assert_eq!(
+        Init::new(
+            None,
+            Some(other),
+            Presentation::Edited {
+                audio: EDIT,
+                video: None
+            }
+        )
+        .unwrap_err(),
+        Error::Config
+    );
+}
+
 // Run the same assertions on targets without a libtest runner. A successful
 // return carries the number of completed cases back to the host.
 #[cfg(not(test))]
@@ -551,6 +609,8 @@ fn main() -> std::process::ExitCode {
         partial_writes_preserve_bytes_and_borrowed_storage,
         packed_audio_keeps_video_borrowed_in_both_track_orders,
         zero_payload_fragment_has_only_a_header,
+        explicit_empty_fragment,
+        indexed_passthrough_keeps_media_clock_and_config,
     ];
     for check in checks {
         check();

@@ -89,6 +89,7 @@ on the sink and backpressure. Retained contiguous output still needs
 | --- | --- |
 | AVC, track 1 | One SPS and one PPS, four-byte NAL lengths, 90 kHz, signed composition offsets |
 | AAC-LC, track 2 | Raw 1024-frame access units, mono or stereo, indexed rates from 7350 through 64000 Hz |
+| Indexed AAC pass-through | `Aac::from_indexed` preserves two-byte signalling for hosts with their own codec policy, including 88.2 and 96 kHz. The legacy sample entry saturates at 65535 Hz. The media clock stays exact. |
 | Live | AVC with optional AAC. For Sapflow audio-only HLS use the zero-duration recording header |
 | Recording | Millisecond movie duration, fixed-width time fields |
 | Edited recording | 48 kHz mono with optional AVC. Edits use a 720 kHz movie clock and track-local media times. Pair with roll signalling and shorten only a confirmed final AAC unit |
@@ -98,8 +99,8 @@ timestamps, measured edits and finality. This writer checks field widths, run
 topology, supported configuration and storage bounds. Use the same track set,
 configuration and edit count when rewriting a header in place. Empty runs are
 ignored. A fragment with no samples, duplicate non-empty tracks, a box over
-32 bits or a track offset over signed 32 bits returns an error. Sapflow can
-serialise an empty fragment, so an adapter would need to handle this difference.
+32 bits or a track offset over signed 32 bits returns an error. Use
+`Fragment::empty(sequence)` explicitly for Sapflow-compatible empty parts.
 
 This prototype excludes MP4 parsing, arbitrary tracks, codecs beyond this
 profile, encryption, extended sizes, playlist policy, recording recovery and

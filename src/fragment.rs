@@ -69,6 +69,22 @@ pub struct Fragment<'a> {
 }
 
 impl<'a> Fragment<'a> {
+    /// Explicit sequence-only fragment with no tracks and an empty mdat.
+    /// Use only for compatibility with a producer that emits empty parts.
+    /// [`Self::new`] still refuses accidental empty input.
+    pub fn empty(sequence: u32) -> Self {
+        Self {
+            sequence,
+            runs: &[],
+            mode: AudioMode::Standard,
+            moof: MOOF_BASE,
+            mdat: MDAT_HEADER,
+            second_offset: 0,
+            audio_bytes: 0,
+            total: (MOOF_BASE + MDAT_HEADER) as usize,
+        }
+    }
+
     /// Calculate lengths and check all offsets before touching output.
     pub fn new(sequence: u32, runs: &'a [TrackRun<'a>], mode: AudioMode) -> Result<Self, Error> {
         let mut moof = MOOF_BASE;
