@@ -698,7 +698,7 @@ fn main() -> std::process::ExitCode {
     std::process::ExitCode::from(u8::try_from(checks.len()).unwrap())
 }
 
-#[test]
+#[cfg_attr(test, test)]
 fn opus_headers_use_the_live_packet_clock_and_channel_mapping() {
     for video in [None, Some(AVC)] {
         for channels in [1, 2] {
