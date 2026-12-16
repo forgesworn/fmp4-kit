@@ -43,6 +43,9 @@ fn write_audio<'a>(
   bytes followed by `payloads()` in order. Keep the samples alive until the
   consumer is finished. Handling partial writes and backpressure belongs to the
   transport.
+- With `alloc`, `header_vec()` owns just that prefix. A live queue can move
+  the original sample buffers behind it in run order, release the borrowed
+  descriptors and share the complete fragment across viewers.
 
 ### Handling a short write
 

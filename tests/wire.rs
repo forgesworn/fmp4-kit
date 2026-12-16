@@ -109,6 +109,8 @@ fn two_tracks_header_and_borrowed_slices_agree_with_contiguous_output() {
             assert_eq!(bytes, f.to_vec().unwrap());
             let mut header = vec![0; f.header_len()];
             let mut split = f.write_header(&mut header).unwrap().to_vec();
+            #[cfg(feature = "alloc")]
+            assert_eq!(split, f.header_vec().unwrap());
             for data in f.payloads() {
                 split.extend_from_slice(data);
             }
