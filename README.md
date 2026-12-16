@@ -1,7 +1,7 @@
 # fmp4-kit
 
 A standalone ForgeSworn library for writing fragmented MP4 from encoded H.264
-and AAC-LC access units. MIT © 2026 TheCryptoDonkey.
+with AAC-LC or Opus audio. MIT © 2026 TheCryptoDonkey.
 
 The Rust crate uses `no_std`, forbids unsafe code and has no third-party
 dependencies, including build and test dependencies. Its default `alloc`
@@ -18,6 +18,11 @@ fmp4-kit = { git = "https://github.com/forgesworn/fmp4-kit.git", tag = "v0.1.0" 
 
 Set `default-features = false` in the dependency for caller-owned storage only.
 Commit your application's Cargo.lock to pin the resolved revision.
+
+For 48 kHz mono or stereo Opus, use `Init::with_opus` and the standard
+audio run. It writes a family-zero `dOps` box with zero pre-skip and gain.
+Use only for packets that already match that timing. It does not encode,
+resample or parse the audio. The edited recording mode is specific to AAC.
 
 ## Writing a part
 

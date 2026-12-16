@@ -1,4 +1,4 @@
-//! Initialisation for the two-track AVC/AAC profile. Version-one time fields keep
+//! Initialisation for AVC and either AAC or Opus. Version-one time fields keep
 //! a recording header the same length when the final duration becomes known.
 use crate::{
     Error, Track,
@@ -109,6 +109,7 @@ pub enum Presentation {
 enum Codec<'a> {
     Video(Avc<'a>),
     Audio(Aac),
+    Opus(u8),
 }
 
 #[derive(Debug)]
@@ -138,7 +139,7 @@ impl<'a> Stream<'a> {
     fn id(&self) -> Track {
         match self.codec {
             Codec::Video(_) => Track::Video,
-            Codec::Audio(_) => Track::Audio,
+            Codec::Audio(_) | Codec::Opus(_) => Track::Audio,
         }
     }
 
@@ -150,6 +151,7 @@ impl<'a> Stream<'a> {
         match self.codec {
             Codec::Video(v) => 86 + 19 + v.sps.len() as u32 + v.pps.len() as u32,
             Codec::Audio(_) => 36 + 39,
+            Codec::Opus(_) => 36 + 19,
         }
     }
 
@@ -181,6 +183,7 @@ impl<'a> Stream<'a> {
         let (width, height, timescale) = match self.codec {
             Codec::Video(v) => (v.width, v.height, 90_000),
             Codec::Audio(a) => (0, 0, a.rate),
+            Codec::Opus(_) => (0, 0, 48_000),
         };
         let video = self.id() == Track::Video;
         out.atom(b"trak", self.trak_len());
@@ -269,6 +272,21 @@ impl<'a> Stream<'a> {
                 out.u16(v.pps.len() as u16);
                 out.put(v.pps);
             }
+            Codec::Opus(channels) => {
+                out.atom(b"Opus", self.entry_len());
+                out.u64(1); // data reference
+                out.u64(0);
+                out.u16(u16::from(channels));
+                out.u16(16);
+                out.u32(0);
+                out.u32(48_000 << 16);
+                out.atom(b"dOps", 19);
+                out.put(&[0, channels]);
+                out.u16(0); // no pre-skip
+                out.u32(48_000);
+                out.u16(0); // unity gain
+                out.put(&[0]); // channel mapping family zero
+            }
             Codec::Audio(a) => {
                 out.atom(b"mp4a", self.entry_len());
                 out.u64(1);
@@ -334,6 +352,28 @@ impl<'a> Init<'a> {
         audio: Option<Aac>,
         presentation: Presentation,
     ) -> Result<Self, Error> {
+        Self::with_audio(video, audio.map(Codec::Audio), presentation)
+    }
+
+    /// A 48 kHz mono or stereo Opus track, optionally alongside AVC.
+    /// For already timed live packets with zero pre-skip, zero gain and
+    /// channel mapping family zero. AAC edit lists are refused.
+    pub fn with_opus(
+        video: Option<Avc<'a>>,
+        channels: u8,
+        presentation: Presentation,
+    ) -> Result<Self, Error> {
+        if !(1..=2).contains(&channels) {
+            return Err(Error::Config);
+        }
+        Self::with_audio(video, Some(Codec::Opus(channels)), presentation)
+    }
+
+    fn with_audio(
+        video: Option<Avc<'a>>,
+        audio: Option<Codec<'a>>,
+        presentation: Presentation,
+    ) -> Result<Self, Error> {
         if video.is_none() && audio.is_none() {
             return Err(Error::Empty);
         }
@@ -356,12 +396,12 @@ impl<'a> Init<'a> {
             } => {
                 if !matches!(
                     audio,
-                    Some(Aac {
+                    Some(Codec::Audio(Aac {
                         rate: 48000,
                         channels: 1,
                         object_type: 2,
                         ..
-                    })
+                    }))
                 ) {
                     return Err(Error::Config);
                 }
@@ -376,9 +416,7 @@ impl<'a> Init<'a> {
             video
                 .map(|v| Stream::new(Codec::Video(v), ve))
                 .transpose()?,
-            audio
-                .map(|a| Stream::new(Codec::Audio(a), ae))
-                .transpose()?,
+            audio.map(|a| Stream::new(a, ae)).transpose()?,
         ];
         let duration = match presentation {
             Presentation::Live => None,
