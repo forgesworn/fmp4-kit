@@ -1,0 +1,463 @@
+//! Wire layout, sizing, borrowed payloads and refusal behaviour.
+use fmp4_kit::*;
+
+const FRAME: Sample<'static> = Sample {
+    duration: 1024,
+    cts: 0,
+    sync: true,
+    data: &[1, 2, 3],
+};
+const AUDIO: TrackRun<'static> = TrackRun {
+    track: Track::Audio,
+    base_time: 0,
+    samples: &[FRAME],
+};
+const AVC: Avc<'static> = Avc {
+    width: 320,
+    height: 180,
+    sps: &[0x67, 0x4d, 0x40, 13],
+    pps: &[0x68, 0xef],
+};
+const EDIT: Edit = Edit {
+    delay: 0,
+    media_time: 2112,
+    duration: 48_000 * 15,
+};
+const ROLL: AudioMode = AudioMode::Roll {
+    final_duration: None,
+};
+
+fn word(data: &[u8], at: usize) -> u32 {
+    u32::from_be_bytes(data[at..at + 4].try_into().unwrap())
+}
+
+#[cfg_attr(test, test)]
+fn single_aac_with_first_sample_flags() {
+    let frag = Fragment::new(1, &[AUDIO], AudioMode::Standard).unwrap();
+    let mut space = [0xcc; 116];
+    let bytes = frag.write_into(&mut space).unwrap();
+    let mut expected = Vec::new();
+    for n in [
+        104_u32,
+        0x6d6f6f66,
+        16,
+        0x6d666864,
+        0,
+        1,
+        80,
+        0x74726166,
+        16,
+        0x74666864,
+        0x20000,
+        2,
+        20,
+        0x74666474,
+        1 << 24,
+        0,
+        0,
+        36,
+        0x7472756e,
+        0x01000b05,
+        1,
+        112,
+        0x02000000,
+        1024,
+        3,
+        0,
+        11,
+        0x6d646174,
+    ] {
+        expected.extend(n.to_be_bytes());
+    }
+    expected.extend([1, 2, 3]);
+    assert_eq!(bytes, expected);
+    assert_eq!(space[115], 0xcc);
+}
+
+#[cfg_attr(test, test)]
+fn two_tracks_header_and_borrowed_slices_agree_with_contiguous_output() {
+    let v = [
+        Sample {
+            duration: 3000,
+            cts: -3000,
+            sync: false,
+            data: &[0, 1],
+        },
+        FRAME,
+    ];
+    let video = TrackRun {
+        track: Track::Video,
+        base_time: u64::MAX,
+        samples: &v,
+    };
+    let blank = TrackRun {
+        samples: &[],
+        ..video
+    };
+    for runs in [[blank, video, AUDIO], [AUDIO, video, blank]] {
+        for mode in [
+            AudioMode::Standard,
+            ROLL,
+            AudioMode::Roll {
+                final_duration: Some(576),
+            },
+        ] {
+            let f = Fragment::new(u32::MAX, &runs, mode).unwrap();
+            let mut out = vec![0; f.encoded_len()];
+            let bytes = f.write_into(&mut out).unwrap();
+            #[cfg(feature = "alloc")]
+            assert_eq!(bytes, f.to_vec().unwrap());
+            let mut header = vec![0; f.header_len()];
+            let mut split = f.write_header(&mut header).unwrap().to_vec();
+            for data in f.payloads() {
+                split.extend_from_slice(data);
+            }
+            assert_eq!(bytes, split);
+            assert_eq!(word(bytes, 0) as usize + 8, f.header_len());
+            assert_eq!(word(bytes, 20), u32::MAX);
+            let mut at = 24;
+            let mut payload = f.header_len();
+            for run in runs.iter().filter(|r| !r.samples.is_empty()) {
+                assert_eq!(word(bytes, at + 20), run.track as u32);
+                assert_eq!(&bytes[at + 36..at + 44], &run.base_time.to_be_bytes());
+                assert_eq!(word(bytes, at + 60) as usize, payload);
+                if run.track == Track::Video {
+                    assert_eq!(word(bytes, at + 52), 0x01000f01);
+                    assert_eq!(word(bytes, at + 72), 0x01010000);
+                    assert_eq!(word(bytes, at + 76) as i32, -3000);
+                } else {
+                    let len = if matches!(
+                        mode,
+                        AudioMode::Roll {
+                            final_duration: Some(_)
+                        }
+                    ) {
+                        576
+                    } else {
+                        1024
+                    };
+                    assert_eq!(word(bytes, at + 68), len);
+                    if mode != AudioMode::Standard {
+                        assert_eq!(&bytes[at + 84..at + 88], b"sbgp");
+                    }
+                }
+                for s in run.samples {
+                    assert_eq!(&bytes[payload..payload + s.data.len()], s.data);
+                    payload += s.data.len();
+                }
+                at += word(bytes, at) as usize;
+            }
+            assert_eq!(payload, bytes.len());
+            assert_eq!(at + 8, f.header_len());
+        }
+    }
+}
+
+#[cfg_attr(test, test)]
+fn refusal_does_not_partially_write() {
+    let f = Fragment::new(3, &[AUDIO], ROLL).unwrap();
+    let mut b = [7; 32];
+    assert_eq!(
+        f.write_into(&mut b),
+        Err(Error::Capacity {
+            required: f.encoded_len()
+        })
+    );
+    assert_eq!(
+        f.write_header(&mut b),
+        Err(Error::Capacity {
+            required: f.header_len()
+        })
+    );
+    let init = Init::new(Some(AVC), None, Presentation::Live).unwrap();
+    assert_eq!(
+        init.write_into(&mut b),
+        Err(Error::Capacity {
+            required: init.encoded_len()
+        })
+    );
+    assert_eq!(b, [7; 32]);
+}
+
+#[cfg_attr(test, test)]
+fn invalid_runs_and_eof_are_explicit_errors() {
+    let blank = TrackRun {
+        samples: &[],
+        ..AUDIO
+    };
+    let video = TrackRun {
+        track: Track::Video,
+        ..AUDIO
+    };
+    let short = [Sample {
+        duration: 100,
+        ..FRAME
+    }];
+    assert_eq!(Fragment::new(1, &[blank], ROLL).unwrap_err(), Error::Empty);
+    assert_eq!(
+        Fragment::new(1, &[AUDIO, AUDIO], ROLL).unwrap_err(),
+        Error::DuplicateTrack
+    );
+    let eof = |n| AudioMode::Roll {
+        final_duration: Some(n),
+    };
+    for n in [0, 1025, u32::MAX] {
+        assert_eq!(
+            Fragment::new(1, &[AUDIO], eof(n)).unwrap_err(),
+            Error::Timing
+        );
+    }
+    for run in [
+        video,
+        TrackRun {
+            samples: &short,
+            ..AUDIO
+        },
+    ] {
+        assert_eq!(Fragment::new(1, &[run], eof(1)).unwrap_err(), Error::Timing);
+    }
+    let audio = [FRAME, FRAME];
+    let runs = [TrackRun {
+        samples: &audio,
+        ..AUDIO
+    }];
+    for n in [1, 576, 1024] {
+        let f = Fragment::new(1, &runs, eof(n)).unwrap();
+        let mut b = [0; 256];
+        let bytes = f.write_into(&mut b).unwrap();
+        assert_eq!(word(bytes, 88), 1024);
+        assert_eq!(word(bytes, 104), n);
+        assert_eq!(audio[1].duration, 1024);
+    }
+}
+
+#[cfg_attr(test, test)]
+fn length_and_signed_offset_limits_precede_payload_allocation() {
+    let shared = vec![0; 1 << 20];
+    let frames = vec![
+        Sample {
+            data: &shared,
+            ..FRAME
+        };
+        4096
+    ];
+    let v = TrackRun {
+        track: Track::Video,
+        samples: &frames,
+        base_time: 0,
+    };
+    assert_eq!(Fragment::new(1, &[v], ROLL).unwrap_err(), Error::Overflow);
+    let half = TrackRun {
+        samples: &frames[..2048],
+        ..v
+    };
+    assert_eq!(
+        Fragment::new(1, &[half, AUDIO], ROLL).unwrap_err(),
+        Error::Overflow
+    );
+    assert!(Fragment::new(1, &[AUDIO, half], ROLL).is_ok());
+}
+
+#[cfg_attr(test, test)]
+fn init_sizing_topology_and_fixed_width_time_fields() {
+    let audio = Some(Aac::new(48000, 1).unwrap());
+    let mut space = [0; 2048];
+    for (v, a) in [(None, audio), (Some(AVC), None), (Some(AVC), audio)] {
+        let mut size = None;
+        for duration_ms in [0, 1, u64::MAX] {
+            let init = Init::new(v, a, Presentation::Recording { duration_ms }).unwrap();
+            let bytes = init.write_into(&mut space).unwrap();
+            #[cfg(feature = "alloc")]
+            assert_eq!(bytes, init.to_vec().unwrap());
+            assert_eq!(*size.get_or_insert(bytes.len()), bytes.len());
+            assert_eq!(word(bytes, 0), 28);
+            assert_eq!(word(bytes, 28) as usize, bytes.len() - 28);
+            assert_eq!(&bytes[32..36], b"moov");
+            assert_eq!(word(bytes, 64), 1000);
+            assert_eq!(&bytes[68..76], &duration_ms.to_be_bytes());
+            assert_eq!(
+                bytes.windows(4).filter(|&b| b == b"trak").count(),
+                usize::from(v.is_some()) + usize::from(a.is_some())
+            );
+        }
+    }
+    let mut size = None;
+    for duration in [0, 1, 720_000 * 7200_u64] {
+        let init = Init::new(
+            Some(AVC),
+            audio,
+            Presentation::Edited {
+                audio: Edit { duration, ..EDIT },
+                video: Some(Edit {
+                    delay: 7200,
+                    media_time: 900,
+                    duration,
+                }),
+            },
+        )
+        .unwrap();
+        let bytes = init.write_into(&mut space).unwrap();
+        assert_eq!(*size.get_or_insert(bytes.len()), bytes.len());
+        assert_eq!(word(bytes, 64), EDIT_TIMESCALE);
+        assert_eq!(&bytes[68..76], &(duration + 7200).to_be_bytes());
+        assert!(bytes.windows(4).any(|b| b == b"sgpd"));
+        assert_eq!(bytes.windows(5).filter(|&b| b == b"elst\x01").count(), 2);
+    }
+}
+
+#[cfg_attr(test, test)]
+fn config_and_edit_checks() {
+    for (hz, ch) in [(48000, 0), (44100, 3), (96000, 1), (47999, 1)] {
+        assert_eq!(Aac::new(hz, ch), Err(Error::Config));
+    }
+    let mono = Some(Aac::new(48000, 1).unwrap());
+    let long = vec![0x67; 65536];
+    for v in [
+        Avc { width: 0, ..AVC },
+        Avc { sps: &[], ..AVC },
+        Avc { pps: &[], ..AVC },
+        Avc { sps: &long, ..AVC },
+        Avc {
+            pps: &[0x67],
+            ..AVC
+        },
+    ] {
+        assert_eq!(
+            Init::new(Some(v), mono, Presentation::Live).unwrap_err(),
+            Error::Config
+        );
+    }
+    assert_eq!(
+        Init::new(None, None, Presentation::Live).unwrap_err(),
+        Error::Empty
+    );
+    let edited = |audio| Presentation::Edited { audio, video: None };
+    assert_eq!(
+        Init::new(Some(AVC), mono, edited(EDIT)).unwrap_err(),
+        Error::Timing
+    );
+    assert_eq!(
+        Init::new(None, Some(Aac::new(44100, 2).unwrap()), edited(EDIT)).unwrap_err(),
+        Error::Config
+    );
+    for edit in [
+        Edit {
+            delay: u64::MAX,
+            ..EDIT
+        },
+        Edit {
+            media_time: u64::MAX,
+            ..EDIT
+        },
+    ] {
+        assert_eq!(
+            Init::new(None, mono, edited(edit)).unwrap_err(),
+            Error::Overflow
+        );
+    }
+}
+
+#[cfg_attr(test, test)]
+fn partial_writes_preserve_bytes_and_borrowed_storage() {
+    let frames = [
+        Sample { data: &[], ..FRAME },
+        FRAME,
+        FRAME,
+        Sample { data: &[], ..FRAME },
+    ];
+    let video = [Sample {
+        data: &[7, 8, 9, 10],
+        sync: false,
+        cts: -2,
+        duration: 3000,
+    }];
+    let runs = [
+        TrackRun {
+            samples: &frames,
+            ..AUDIO
+        },
+        TrackRun {
+            samples: &[],
+            ..AUDIO
+        },
+        TrackRun {
+            track: Track::Video,
+            base_time: 42,
+            samples: &video,
+        },
+    ];
+    let fragment = Fragment::new(10, &runs, ROLL).unwrap();
+    let mut scratch = [0xcc; 512];
+    let expected = fragment.write_into(&mut scratch).unwrap();
+    let mut header = [0xbd; 512];
+    let h = fragment.header_len();
+    assert!(
+        matches!(fragment.parts(&mut header[..h-1]),Err(Error::Capacity {required}) if required==h)
+    );
+    assert_eq!(header, [0xbd; 512]);
+    let start = fragment.parts(&mut header).unwrap();
+    assert_eq!(start.remaining(), expected.len());
+    let slices: Vec<_> = start.chunks().collect();
+    assert_eq!(slices.len(), 4);
+    assert_eq!(slices[0], &expected[..h]);
+    assert!(core::ptr::eq(slices[1], frames[1].data));
+    assert!(core::ptr::eq(slices[3], video[0].data));
+    for split in 0..=expected.len() {
+        let mut progress = start.clone();
+        progress.advance(split).unwrap();
+        let left = expected.len() - split;
+        assert_eq!(progress.remaining(), left);
+        assert!(progress.advance(left + 1).is_err());
+        assert!(progress.advance(usize::MAX).is_err());
+        assert_eq!(progress.remaining(), left);
+        let tail = progress.chunks().flatten().copied().collect::<Vec<_>>();
+        assert_eq!(tail, expected[split..]);
+        progress.advance(left).unwrap();
+        assert_eq!(progress.remaining(), 0);
+        assert_eq!(progress.chunks().next(), None);
+    }
+    let mut progress = start;
+    for remaining in (1..=expected.len()).rev() {
+        assert_eq!(progress.remaining(), remaining);
+        let bytes = progress.chunks().next().unwrap();
+        assert_eq!(bytes[0], expected[expected.len() - remaining]);
+        progress.advance(1).unwrap();
+    }
+    assert_eq!(progress.chunks().next(), None);
+}
+
+#[cfg_attr(test, test)]
+fn zero_payload_fragment_has_only_a_header() {
+    let runs = [TrackRun {
+        samples: &[Sample { data: &[], ..FRAME }],
+        ..AUDIO
+    }];
+    let f = Fragment::new(1, &runs, AudioMode::Standard).unwrap();
+    let mut header = [0; 128];
+    let mut parts = f.parts(&mut header).unwrap();
+    assert_eq!(parts.chunks().count(), 1);
+    parts.advance(f.header_len()).unwrap();
+    assert_eq!(parts.remaining(), 0);
+    assert_eq!(parts.chunks().next(), None);
+}
+
+// Run the same assertions on targets without a libtest runner. A successful
+// return carries the number of completed cases back to the host.
+#[cfg(not(test))]
+fn main() -> std::process::ExitCode {
+    let checks: &[fn()] = &[
+        single_aac_with_first_sample_flags,
+        two_tracks_header_and_borrowed_slices_agree_with_contiguous_output,
+        refusal_does_not_partially_write,
+        invalid_runs_and_eof_are_explicit_errors,
+        length_and_signed_offset_limits_precede_payload_allocation,
+        init_sizing_topology_and_fixed_width_time_fields,
+        config_and_edit_checks,
+        partial_writes_preserve_bytes_and_borrowed_storage,
+        zero_payload_fragment_has_only_a_header,
+    ];
+    for check in checks {
+        check();
+    }
+    std::process::ExitCode::from(u8::try_from(checks.len()).unwrap())
+}

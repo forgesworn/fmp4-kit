@@ -1,0 +1,7 @@
+/target/
+*.local.md
+*.mp4
+*.aac
+*.h264
+__pycache__/
+.DS_Store

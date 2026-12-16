@@ -1,0 +1,103 @@
+# fmp4-kit
+
+A standalone ForgeSworn prototype for writing fragmented MP4 from encoded H.264
+and AAC-LC access units. MIT © 2026 TheCryptoDonkey.
+
+The Rust crate uses `no_std`, forbids unsafe code and has no third-party
+dependencies, including build and test dependencies. Its default `alloc`
+feature adds owned output. Disable it to work entirely in caller storage.
+
+## Writing a part
+
+The encoder or muxer supplies the clock, duration and sync flag of each sample.
+Prepare `Init` once per codec configuration. Then prepare a `Fragment` for each
+part, with at most one non-empty run per track.
+
+```rust
+use fmp4_kit::{Aac, AudioMode, Error, Fragment, Init, Presentation, Sample, Track, TrackRun};
+
+fn write_audio<'a>(
+    raw_aac: &[u8],
+    init_buffer: &'a mut [u8],
+    part_buffer: &'a mut [u8],
+) -> Result<(&'a [u8], &'a [u8]), Error> {
+    let audio = Aac::new(48_000, 2)?;
+    let init = Init::new(None, Some(audio), Presentation::Recording { duration_ms: 0 })?;
+    let frames = [Sample { duration: 1024, cts: 0, sync: true, data: raw_aac }];
+    let runs = [TrackRun { track: Track::Audio, base_time: 0, samples: &frames }];
+    let fragment = Fragment::new(1, &runs, AudioMode::Standard)?;
+    Ok((init.write_into(init_buffer)?, fragment.write_into(part_buffer)?))
+}
+# let mut i = [0; 1024];
+# let mut p = [0; 256];
+# let (init, part) = write_audio(&[1, 2, 3], &mut i, &mut p)?;
+# assert_eq!(&init[4..8], b"ftyp");
+# assert_eq!(&part[4..8], b"moof");
+# Ok::<(), Error>(())
+```
+
+- `encoded_len()` gives the complete length. A short buffer is refused before
+  any bytes are changed. `to_vec()` uses one exact reservation with `alloc`.
+- `write_into()` writes the header once and copies each payload once.
+- `write_header()` writes only the `moof` and `mdat` prefix. Send the returned
+  bytes followed by `payloads()` in order. Keep the samples alive until the
+  consumer is finished. Handling partial writes and backpressure belongs to the
+  transport.
+
+### Handling a short write
+
+Use `let mut pending = fragment.parts(&mut header)?;` to assemble the header
+once. Take a bounded number of slices from `pending.chunks()`, write them in
+order, then call `pending.advance(accepted_bytes)?`. Discard the temporary slice
+descriptors after each write. Keep the cursor on a would-block result and
+resume on the same stream. Stop when `pending.remaining() == 0`. A failed
+connection needs the host's recovery policy.
+
+The [native example](examples/send.rs) and its [writer](examples/support/vectored.rs)
+use at most 32 descriptors. The cursor borrows the original payloads without
+assembling a contiguous copy. A transport, kernel or TLS layer can still copy
+data. Retaining samples for slow consumers also needs a bounded queue in the
+host. Use `write_into` to reuse a single buffer when the sink needs contiguous
+data. Choose the path using measurements for the intended transport.
+
+## Supported profile
+
+| Stream | Input and timing |
+| --- | --- |
+| AVC, track 1 | One SPS and one PPS, four-byte NAL lengths, 90 kHz, signed composition offsets |
+| AAC-LC, track 2 | Raw 1024-frame access units, mono or stereo, indexed rates from 7350 through 64000 Hz |
+| Live | AVC with optional AAC. For Sapflow audio-only HLS use the zero-duration recording header |
+| Recording | Millisecond movie duration, fixed-width time fields |
+| Edited recording | 48 kHz mono with optional AVC. Edits use a 720 kHz movie clock and track-local media times. Pair with roll signalling and shorten only a confirmed final AAC unit |
+
+The caller supplies valid codec data, matching track declarations, coherent
+timestamps, measured edits and finality. This writer checks field widths, run
+topology, supported configuration and storage bounds. Use the same track set,
+configuration and edit count when rewriting a header in place. Empty runs are
+ignored. A fragment with no samples, duplicate non-empty tracks, a box over
+32 bits or a track offset over signed 32 bits returns an error. Sapflow can
+serialise an empty fragment, so an adapter would need to handle this difference.
+
+This prototype excludes MP4 parsing, arbitrary tracks, codecs beyond this
+profile, encryption, extended sizes, playlist policy, recording recovery and
+I/O. The design follows the [ISO BMFF byte stream structure](https://www.w3.org/TR/mse-byte-stream-format-isobmff/)
+and targets Sapflow's emitted bytes. Full conformance and device acceptance
+remain open.
+
+## Checks
+
+```sh
+cargo test --locked --offline
+cargo test --locked --offline --no-default-features
+cargo clippy --locked --offline --all-targets -- -D warnings
+cargo clippy --locked --offline --all-targets --no-default-features -- -D warnings
+cargo fmt --all --check
+cargo run --offline --locked --no-default-features --example send
+python3 -B scripts/check-targets.py --installed
+```
+
+See [target coverage and build commands](PORTABILITY.md).
+
+The optional [comparison](COMPARISON.md) builds a separate executable against
+a sibling Sapflow checkout. No Sapflow dependency or source patch enters this
+crate. There is no published package or change to Sapflow.
