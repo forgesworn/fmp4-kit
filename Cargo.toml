@@ -6,6 +6,7 @@ edition = "2024"
 rust-version = "1.94"
 description = "Bounded fragmented MP4 writing for live H.264 and AAC"
 license = "MIT"
+repository = "https://github.com/forgesworn/fmp4-kit"
 publish = false
 
 [features]

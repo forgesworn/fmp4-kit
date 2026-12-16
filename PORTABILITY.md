@@ -64,7 +64,7 @@ cargo build --locked --offline --release --target thumbv7em-none-eabi --no-defau
 
 The [workflow](.github/workflows/check.yml) provisions the full cross-target
 list and schedules native Cargo tests on Linux x86-64 and ARM64, macOS and
-Windows. Only local checks have run. The Windows hosted job uses the host's
+Windows. See [workflow runs](https://github.com/forgesworn/fmp4-kit/actions) for results. The Windows hosted job uses the host's
 native toolchain in addition to the separate Windows GNU compile probe.
 
 The CPU-specific builds are separate compiler probes. The application should

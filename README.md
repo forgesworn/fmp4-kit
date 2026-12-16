@@ -1,11 +1,23 @@
 # fmp4-kit
 
-A standalone ForgeSworn prototype for writing fragmented MP4 from encoded H.264
+A standalone ForgeSworn library for writing fragmented MP4 from encoded H.264
 and AAC-LC access units. MIT © 2026 TheCryptoDonkey.
 
 The Rust crate uses `no_std`, forbids unsafe code and has no third-party
 dependencies, including build and test dependencies. Its default `alloc`
 feature adds owned output. Disable it to work entirely in caller storage.
+
+## Using the source release
+
+With Rust 1.94 or later, add the tagged source to your Cargo manifest.
+
+```toml
+[dependencies]
+fmp4-kit = { git = "https://github.com/forgesworn/fmp4-kit.git", tag = "v0.1.0" }
+```
+
+Set `default-features = false` in the dependency for caller-owned storage only.
+Commit your application's Cargo.lock to pin the resolved revision.
 
 ## Writing a part
 
@@ -128,7 +140,7 @@ ignored. A fragment with no samples, duplicate non-empty tracks, a box over
 32 bits or a track offset over signed 32 bits returns an error. Use
 `Fragment::empty(sequence)` explicitly for Sapflow-compatible empty parts.
 
-This prototype excludes MP4 parsing, arbitrary tracks, codecs beyond this
+This release excludes MP4 parsing, arbitrary tracks, codecs beyond this
 profile, encryption, extended sizes, playlist policy, recording recovery and
 I/O. The design follows the [ISO BMFF byte stream structure](https://www.w3.org/TR/mse-byte-stream-format-isobmff/)
 and targets Sapflow's emitted bytes. Full conformance and device acceptance
@@ -151,4 +163,4 @@ See [target coverage and build commands](PORTABILITY.md).
 The optional [comparison](COMPARISON.md) builds a separate executable against
 a sibling Sapflow checkout. See [M4 results](comparison/M4.md) for separate
 CPU, throughput and per-part latency measurements. The kit still has no
-third-party dependencies. No package was published or change made to Sapflow.
+third-party dependencies. The measurements record the Sapflow revisions used for each comparison.
