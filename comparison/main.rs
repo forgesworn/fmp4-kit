@@ -426,16 +426,20 @@ fn benchmark(command: &str) {
         let start = usize::from(v.is_empty());
         let sap = &old_runs[start..];
         let kit = &kr[start..];
-        if matches!(command, "mixed" | "socket" | "serial") && case != "mixed" {
+        if matches!(command, "mixed" | "socket" | "serial" | "cost") && case != "mixed" {
             continue;
         }
         if command == "mixed" {
             mixed::measure(sap, kit, mode);
             continue;
         }
-        if matches!(command, "delivery" | "socket" | "serial") {
+        if matches!(command, "delivery" | "socket" | "serial" | "cost") {
             #[cfg(unix)]
-            delivery::measure(case, sap, kit, mode, command);
+            if command == "cost" {
+                delivery::measure::<true>(case, sap, kit, mode, command);
+            } else {
+                delivery::measure::<false>(case, sap, kit, mode, command);
+            }
             #[cfg(not(unix))]
             panic!("socket delivery comparison requires Unix");
             #[cfg(unix)]
@@ -488,8 +492,10 @@ fn main() {
             check_init();
             check_fragments();
         }
-        Some(cmd @ ("bench" | "delivery" | "mixed" | "socket" | "serial")) => benchmark(cmd),
+        Some(cmd @ ("bench" | "delivery" | "mixed" | "socket" | "serial" | "cost")) => {
+            benchmark(cmd)
+        }
         Some("media") => media(Path::new(&std::env::args().nth(2).unwrap())),
-        _ => panic!("expected check, bench, delivery, mixed, socket, serial or media"),
+        _ => panic!("expected check, bench, delivery, mixed, socket, serial, cost or media"),
     }
 }

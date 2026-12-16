@@ -122,5 +122,6 @@ python3 -B scripts/check-targets.py --installed
 See [target coverage and build commands](PORTABILITY.md).
 
 The optional [comparison](COMPARISON.md) builds a separate executable against
-a sibling Sapflow checkout. No Sapflow dependency or source patch enters this
-crate. There is no published package or change to Sapflow.
+a sibling Sapflow checkout. See [M4 results](comparison/M4.md) for separate
+CPU, throughput and per-part latency measurements. The kit still has no
+third-party dependencies. No package was published or change made to Sapflow.

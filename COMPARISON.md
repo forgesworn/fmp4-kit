@@ -1,5 +1,8 @@
 # Comparison with Sapflow's current fMP4 writer
 
+See the [M4 Max repeat](comparison/M4.md) for per-part latency, process CPU
+and the comparison with the concurrent 128 KiB socket results below.
+
 Local prototype run on 16 December 2026. The baseline calls the public
 `sapflow_hls::fmp4` functions using `mp4-atom` 0.16.2, including Sapflow's
 existing direct payload copy. The candidate calls `Fragment::new` and

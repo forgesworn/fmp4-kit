@@ -154,7 +154,7 @@ def mixed_summary(rows, names, rounds, comparable):
               wins, "rounds", *values)
 
 
-def mixed_socket(command, capacity):
+def mixed_socket(command, capacity, writer=None):
     sender, receiver = socket.socketpair()
     with sender, receiver:
         if capacity:
@@ -175,14 +175,24 @@ def mixed_socket(command, capacity):
                 raise ValueError("socket closed during probe")
             left -= len(data)
         receiver.settimeout(None)
-        print(command, "request", capacity or "default", "actual buffers", buffers,
-              "first write", accepted, "/", size, flush=True)
+        if writer is None:
+            print(command, "request", capacity or "default", "actual buffers", buffers,
+                  "first write", accepted, "/", size, flush=True)
         if command == "serial" and accepted != size:
             raise ValueError("serial send needs space for one mixed part")
-        trial = subprocess.run([BINARY, command], cwd=ROOT, stdin=sender, stdout=receiver,
+        args = [BINARY, command] if writer is None else [BINARY, command, writer]
+        trial = subprocess.run(args, cwd=ROOT, stdin=sender, stdout=receiver,
                                stderr=subprocess.PIPE, text=True, timeout=90)
         if trial.returncode:
             raise RuntimeError(trial.stderr)
+        if writer is not None:
+            fields = trial.stderr.split()
+            if len(fields) != 8 or fields[:5] != ["cost", str(size), "128", "4096", writer]:
+                raise ValueError(f"unexpected receipt {trial.stderr}")
+            p50, p99, worst = map(int, fields[5:])
+            if not 0 < p50 <= p99 <= worst:
+                raise ValueError(f"invalid latency {trial.stderr}")
+            return (buffers, accepted), (p50, p99, worst)
         rows = {}
         for line in trial.stderr.splitlines():
             case, length, n, i, name, ns = line.split()
@@ -220,10 +230,46 @@ def mixed():
         mixed_summary(rows, names, 20, names[1:])
 
 
+def mixed_cost():
+    """Measure one writer per child, including its verification thread."""
+    if os.name != "posix":
+        raise SystemExit("mixed cost requires Unix sockets and child CPU accounting")
+    import resource
+
+    def cpu():
+        usage = resource.getrusage(resource.RUSAGE_CHILDREN)
+        return usage.ru_utime + usage.ru_stime
+
+    names = ["Sapflow", "Owned", "Reused", "Vectored", "Packed"]
+    rows = {}
+    profile = None
+    for i in range(2 * len(names)):
+        start = i % len(names)
+        order = names[start:] + names[:start]
+        if i >= len(names):
+            order.reverse()
+        for name in order:
+            before = cpu()
+            observed, latency = mixed_socket("cost", 128 * 1024, name)
+            # Child CPU includes startup, 128 warm-ups, 4096 measured parts,
+            # both threads, byte checks, timing, sorting and teardown.
+            ns = round((cpu() - before) * 1e9 / (128 + 4096))
+            if profile is None:
+                profile = observed
+                print("cost actual buffers and first write", profile, flush=True)
+            if profile != observed or ns <= 0:
+                raise ValueError(f"invalid CPU or socket profile {ns}, {observed}")
+            rows[i, name] = (ns, *latency)
+    for j, metric in enumerate(("CPU", "p50", "p99", "maximum")):
+        print("Cost metric in ns per part", metric)
+        trials = {key: value[j] for key, value in rows.items()}
+        mixed_summary(trials, names, 10, names[1:])
+
+
 def main():
     options = sys.argv[1:]
-    if any(s not in {"--media", "--bench", "--delivery", "--mixed"} for s in options):
-        sys.exit("usage: python3 comparison/run.py [--media] [--bench] [--delivery] [--mixed]")
+    if any(s not in {"--media", "--bench", "--delivery", "--mixed", "--mixed-cost"} for s in options):
+        sys.exit("usage: python3 comparison/run.py [--media] [--bench] [--delivery] [--mixed] [--mixed-cost]")
     compile_comparison()
     print(run(BINARY, "check").decode().strip())
     if "--media" in options:
@@ -234,6 +280,8 @@ def main():
         mixed()
         if hasattr(os, "getloadavg"):
             print("load averages", os.getloadavg())
+    if "--mixed-cost" in options:
+        mixed_cost()
     if "--delivery" in options:
         print("load averages", os.getloadavg(), flush=True)
         delivery(run(BINARY, "delivery"))

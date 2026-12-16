@@ -42,7 +42,8 @@ impl Receiver {
     }
 }
 
-pub(super) fn measure(
+// The per-part clock reads are compiled out of the ordinary throughput run.
+pub(super) fn measure<const COST: bool>(
     case: &str,
     sap: &[old::TrackRun<'_>],
     kit: &[TrackRun<'_>],
@@ -54,16 +55,27 @@ pub(super) fn measure(
     let expected = baseline(0, sap, mode).to_vec();
     let size = expected.len();
     let count: u32 = match size {
+        _ if COST => 4096,
         0..=4096 => 512,
         4097..=100_000 => 128,
         _ => 32,
     };
-    let writers: &[Writer] = if inherited {
+    let writers: &[Writer] = if COST {
+        // A fresh child per writer lets the parent measure process CPU.
+        match std::env::args().nth(2).as_deref() {
+            Some("Sapflow") => &[Sapflow],
+            Some("Owned") => &[Owned],
+            Some("Reused") => &[Reused],
+            Some("Vectored") => &[Vectored],
+            Some("Packed") => &[Packed],
+            _ => panic!("expected a mixed writer"),
+        }
+    } else if inherited {
         &[Sapflow, Reused, Vectored, Packed, Owned]
     } else {
         &[Sapflow, Reused, Vectored]
     };
-    let rounds = writers.len() * 2;
+    let rounds = if COST { 1 } else { writers.len() * 2 };
     let batches = writers.len() * rounds;
     let timeout = Some(Duration::from_secs(10));
     // For the buffer comparison Python configures both ends before passing
@@ -84,7 +96,9 @@ pub(super) fn measure(
     let mut check = expected.clone();
     check[20..24].copy_from_slice(&count.to_be_bytes());
     equal("sequence position", &baseline(count, sap, mode), &check);
-    let warmup = 8;
+    let warmup = if COST { 128 } else { 8 };
+    let capacity = if COST { count as usize } else { 0 };
+    let mut starts = Vec::with_capacity(capacity);
     let mut local = Some(Receiver {
         socket: recv,
         expected,
@@ -95,15 +109,20 @@ pub(super) fn measure(
     let reader = (command != "serial").then(|| {
         let mut receiver = local.take().unwrap();
         thread::spawn(move || {
+            let mut finishes = Vec::with_capacity(capacity);
             for _ in 0..batches {
                 for n in [warmup, count] {
                     for seq in 1..=n {
                         receiver.receive(seq);
+                        if COST && n == count {
+                            finishes.push(Instant::now());
+                        }
                     }
                     receiver.socket.write_all(&[1]).unwrap();
                 }
             }
             receiver.finish();
+            finishes
         })
     });
     let mut scratch = vec![0; size];
@@ -119,6 +138,9 @@ pub(super) fn measure(
             for n in [warmup, count] {
                 let timer = Instant::now();
                 for seq in 1..=n {
+                    if COST && n == count {
+                        starts.push(Instant::now());
+                    }
                     let fragment =
                         || Fragment::new(black_box(seq), black_box(kit), black_box(mode)).unwrap();
                     match writer {
@@ -153,7 +175,7 @@ pub(super) fn measure(
                     assert_eq!(ack, [1]);
                 }
                 let elapsed = timer.elapsed().as_nanos();
-                if n == count {
+                if !COST && n == count {
                     let mean = elapsed / u128::from(n);
                     if inherited {
                         eprintln!("{case} {size} {n} {round} {writer:?} {mean}");
@@ -166,7 +188,25 @@ pub(super) fn measure(
     }
     send.shutdown(Shutdown::Write).unwrap();
     if let Some(reader) = reader {
-        reader.join().unwrap();
+        let finishes = reader.join().unwrap();
+        if COST {
+            assert_eq!(starts.len(), capacity);
+            assert_eq!(finishes.len(), capacity);
+            let mut latency: Vec<_> = starts
+                .into_iter()
+                .zip(finishes)
+                .map(|(a, b)| b.checked_duration_since(a).unwrap().as_nanos())
+                .collect();
+            latency.sort_unstable();
+            let percentile = |p: usize| latency[(capacity * p).div_ceil(100) - 1];
+            eprintln!(
+                "cost {size} {warmup} {count} {:?} {} {} {}",
+                writers[0],
+                percentile(50),
+                percentile(99),
+                latency[capacity - 1]
+            );
+        }
     } else {
         local.unwrap().finish();
     }
