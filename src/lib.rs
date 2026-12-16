@@ -1,4 +1,4 @@
-//! A small ISO BMFF writer for H.264 and AAC. All clocks are integer ticks.
+//! A small ISO BMFF writer for H.264, AAC and Opus. All clocks are integer ticks.
 //!
 //! ```
 //! use fmp4_kit::{AudioMode, Fragment, Sample, Track, TrackRun};
@@ -35,7 +35,7 @@ pub use init::{Aac, Avc, EDIT_TIMESCALE, Edit, Init, Presentation};
 pub enum Track {
     /// AVC with a 90 kHz clock.
     Video = 1,
-    /// AAC at the configured sample rate.
+    /// AAC at the configured rate or Opus at 48 kHz.
     Audio = 2,
 }
 
@@ -47,7 +47,7 @@ pub enum Error {
     Empty,
     /// More than one run for the same track.
     DuplicateTrack,
-    /// Unsupported AAC settings or invalid AVC configuration fields.
+    /// Unsupported audio settings or invalid AVC configuration fields.
     Config,
     /// Invalid edit or final AAC duration.
     Timing,

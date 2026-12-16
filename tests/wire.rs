@@ -690,9 +690,59 @@ fn main() -> std::process::ExitCode {
         zero_payload_fragment_has_only_a_header,
         explicit_empty_fragment,
         indexed_passthrough_keeps_media_clock_and_config,
+        opus_headers_use_the_live_packet_clock_and_channel_mapping,
     ];
     for check in checks {
         check();
     }
     std::process::ExitCode::from(u8::try_from(checks.len()).unwrap())
+}
+
+#[test]
+fn opus_headers_use_the_live_packet_clock_and_channel_mapping() {
+    for video in [None, Some(AVC)] {
+        for channels in [1, 2] {
+            let mut buf = [0; 2048];
+            let init = Init::with_opus(video, channels, Presentation::Live).expect("Opus");
+            let bytes = init.write_into(&mut buf).expect("header");
+            let at = bytes
+                .windows(4)
+                .position(|w| w == b"Opus")
+                .expect("sample entry")
+                - 4;
+            assert_eq!(word(bytes, at), 55);
+            assert_eq!(word(bytes, at + 24), (u32::from(channels) << 16) | 16);
+            assert_eq!(word(bytes, at + 32), 48_000 << 16);
+            assert_eq!(
+                &bytes[at + 36..at + 55],
+                &[
+                    0, 0, 0, 19, b'd', b'O', b'p', b's', 0, channels, 0, 0, 0, 0, 0xbb, 0x80, 0, 0,
+                    0
+                ]
+            );
+            let file = |duration_ms| {
+                Init::with_opus(video, channels, Presentation::Recording { duration_ms })
+                    .expect("file")
+                    .encoded_len()
+            };
+            assert_eq!(file(0), file(u64::MAX));
+        }
+    }
+    for channels in [0, 3, 255] {
+        assert!(matches!(
+            Init::with_opus(None, channels, Presentation::Live),
+            Err(Error::Config)
+        ));
+    }
+    assert!(matches!(
+        Init::with_opus(
+            None,
+            1,
+            Presentation::Edited {
+                audio: EDIT,
+                video: None
+            }
+        ),
+        Err(Error::Config)
+    ));
 }
