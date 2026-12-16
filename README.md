@@ -60,6 +60,29 @@ data. Retaining samples for slow consumers also needs a bounded queue in the
 host. Use `write_into` to reuse a single buffer when the sink needs contiguous
 data. Choose the path using measurements for the intended transport.
 
+### Mixed audio and video
+
+If small AAC units use too many buffers for the sink, give
+`fragment.parts_with_packed_audio(&mut scratch)?` at least
+`fragment.packed_audio_len()` bytes. Use the same `chunks()` and `advance()`
+loop. The writer copies the AAC into scratch and keeps the video borrowed.
+For audio first, the AAC follows the header in the same slice. For video first,
+the AAC occupies one final slice. Track order and sample timing stay intact.
+
+For the [mixed comparison](COMPARISON.md#mixed-audio-and-video), six video
+samples and ten AAC units produce 66,116 bytes in every mode.
+
+| Method | Caller buffer | Media copied at assembly | Non-empty slices |
+| --- | ---: | ---: | ---: |
+| `parts` | 416 B | 0 B | 17 |
+| `parts_with_packed_audio` | 3,616 B | 3,200 B | 8 |
+| `write_into` | 66,116 B | 65,700 B | 1 |
+
+A sink taking eight slices per call can accept the packed example in one
+call if it has space. This is an explicit choice. The fastest path depends
+on the sink and backpressure. Retained contiguous output still needs
+`write_into` or `to_vec`. Budget storage per outstanding part.
+
 ## Supported profile
 
 | Stream | Input and timing |

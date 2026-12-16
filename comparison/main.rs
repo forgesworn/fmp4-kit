@@ -246,14 +246,22 @@ fn check_fragments() {
                 }
                 equal("scatter", &expected, &parts);
                 let mut header = vec![0; frag.header_len()];
-                let mut remaining = frag.parts(&mut header).unwrap();
-                let mut received = Vec::new();
-                while remaining.remaining() > 0 {
-                    let n = remaining.remaining().min(137 + seed as usize);
-                    received.extend(remaining.chunks().flatten().take(n).copied());
-                    remaining.advance(n).unwrap();
+                let mut packed = vec![0; frag.packed_audio_len()];
+                for (name, mut pending) in [
+                    ("partial", frag.parts(&mut header).unwrap()),
+                    (
+                        "packed audio",
+                        frag.parts_with_packed_audio(&mut packed).unwrap(),
+                    ),
+                ] {
+                    let mut received = Vec::with_capacity(expected.len());
+                    while pending.remaining() > 0 {
+                        let n = pending.remaining().min(137 + seed as usize);
+                        received.extend(pending.chunks().flatten().take(n).copied());
+                        pending.advance(n).unwrap();
+                    }
+                    equal(name, &expected, &received);
                 }
-                equal("partial", &expected, &received);
                 checked += 1;
             }
         }
@@ -329,7 +337,14 @@ fn media(dir: &Path) {
             &old::encode_part(i as u32 + 1, &runs),
             &part,
         );
-        output.extend_from_slice(&part);
+        let f = Fragment::new(i as u32 + 1, &kr, AudioMode::Standard).unwrap();
+        let mut storage = vec![0; f.packed_audio_len()];
+        let packed = f.parts_with_packed_audio(&mut storage).unwrap();
+        let start = output.len();
+        for chunk in packed.chunks() {
+            output.extend_from_slice(chunk);
+        }
+        equal("generated packed part", &part, &output[start..]);
     }
     fs::write(dir.join("out.mp4"), output).unwrap();
     println!("exact generated AVC/AAC init + five fragments");
@@ -338,7 +353,9 @@ fn media(dir: &Path) {
 #[cfg(unix)]
 mod delivery;
 
-fn benchmark(deliver: bool) {
+mod mixed;
+
+fn benchmark(command: &str) {
     const N: u32 = 2000;
     const ROUNDS: usize = 8;
     for (case, first, other, count, bytes, mode) in [
@@ -409,9 +426,16 @@ fn benchmark(deliver: bool) {
         let start = usize::from(v.is_empty());
         let sap = &old_runs[start..];
         let kit = &kr[start..];
-        if deliver {
+        if matches!(command, "mixed" | "socket" | "serial") && case != "mixed" {
+            continue;
+        }
+        if command == "mixed" {
+            mixed::measure(sap, kit, mode);
+            continue;
+        }
+        if matches!(command, "delivery" | "socket" | "serial") {
             #[cfg(unix)]
-            delivery::measure(case, sap, kit, mode);
+            delivery::measure(case, sap, kit, mode, command);
             #[cfg(not(unix))]
             panic!("socket delivery comparison requires Unix");
             #[cfg(unix)]
@@ -464,9 +488,8 @@ fn main() {
             check_init();
             check_fragments();
         }
-        Some("bench") => benchmark(false),
-        Some("delivery") => benchmark(true),
+        Some(cmd @ ("bench" | "delivery" | "mixed" | "socket" | "serial")) => benchmark(cmd),
         Some("media") => media(Path::new(&std::env::args().nth(2).unwrap())),
-        _ => panic!("expected check, bench, delivery or media"),
+        _ => panic!("expected check, bench, delivery, mixed, socket, serial or media"),
     }
 }

@@ -74,3 +74,75 @@ fn bounded_batches_can_resume_after_backpressure() {
     let mut output = [0; 2048];
     assert_eq!(w.data, f.write_into(&mut output).unwrap());
 }
+
+#[test]
+fn packing_keeps_a_mixed_part_within_eight_buffers() {
+    // Model a sink which accepts at most eight buffers in a single call.
+    #[derive(Default)]
+    struct Limited {
+        data: Vec<u8>,
+        calls: usize,
+    }
+    impl Write for Limited {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            unreachable!()
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+        fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
+            self.calls += 1;
+            let start = self.data.len();
+            for buf in bufs.iter().take(8) {
+                self.data.extend_from_slice(buf);
+            }
+            Ok(self.data.len() - start)
+        }
+    }
+    let mut video = [Sample {
+        duration: 3000,
+        sync: false,
+        cts: -900,
+        data: &[1; 8500],
+    }; 6];
+    video[0].data = &[2; 20_000];
+    video[0].sync = true;
+    let audio = [Sample {
+        duration: 1024,
+        sync: true,
+        cts: 0,
+        data: &[3; 320],
+    }; 10];
+    let runs = [
+        TrackRun {
+            track: Track::Video,
+            base_time: 900_000,
+            samples: &video,
+        },
+        TrackRun {
+            track: Track::Audio,
+            base_time: 480_000,
+            samples: &audio,
+        },
+    ];
+    let f = Fragment::new(1, &runs, AudioMode::Standard).unwrap();
+    assert_eq!(
+        (f.header_len(), f.packed_audio_len(), f.encoded_len()),
+        (416, 3616, 66116)
+    );
+    let mut header = [0; 416];
+    let mut scratch = [0; 3616];
+    let mut full = vec![0; f.encoded_len()];
+    let expected = f.write_into(&mut full).unwrap();
+    for (mut cursor, buffers, calls) in [
+        (f.parts(&mut header).unwrap(), 17, 3),
+        (f.parts_with_packed_audio(&mut scratch).unwrap(), 8, 1),
+    ] {
+        assert_eq!(cursor.chunks().count(), buffers);
+        let mut sink = Limited::default();
+        vectored::drain(&mut sink, &mut cursor).unwrap();
+        assert_eq!(sink.data, expected);
+        assert_eq!(sink.calls, calls);
+        assert_eq!(cursor.remaining(), 0);
+    }
+}

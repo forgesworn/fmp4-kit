@@ -63,6 +63,8 @@ pub struct Fragment<'a> {
     mode: AudioMode,
     moof: u32,
     mdat: u32,
+    second_offset: u32,
+    audio_bytes: u32,
     total: usize,
 }
 
@@ -74,6 +76,7 @@ impl<'a> Fragment<'a> {
         let mut last_offset = 0;
         let mut seen = 0;
         let mut last_audio = None;
+        let mut audio_bytes = 0;
         for run in runs {
             if run.samples.is_empty() {
                 continue;
@@ -96,6 +99,9 @@ impl<'a> Fragment<'a> {
             for sample in run.samples {
                 let len = u32::try_from(sample.data.len()).map_err(|_| Error::Overflow)?;
                 payload = payload.checked_add(len).ok_or(Error::Overflow)?;
+            }
+            if run.track == Track::Audio {
+                audio_bytes = payload - last_offset;
             }
         }
         if seen == 0 {
@@ -122,6 +128,8 @@ impl<'a> Fragment<'a> {
             mode,
             moof,
             mdat,
+            second_offset: last as u32,
+            audio_bytes,
             total,
         })
     }
@@ -134,6 +142,11 @@ impl<'a> Fragment<'a> {
     /// Size of the moof and mdat header together.
     pub fn header_len(&self) -> usize {
         (self.moof + MDAT_HEADER) as usize
+    }
+
+    /// Exact storage for [`Self::parts_with_packed_audio`], including the header.
+    pub fn packed_audio_len(&self) -> usize {
+        self.header_len() + self.audio_bytes as usize
     }
 
     /// Borrow payload slices in wire order, for vectored I/O after the header.
@@ -178,7 +191,7 @@ impl<'a> Fragment<'a> {
         out.atom(b"mfhd", 16);
         out.u32(0);
         out.u32(self.sequence);
-        let mut offset = self.header_len();
+        let mut offset = self.header_len() as u32;
         for run in self.runs {
             let count = run.samples.len() as u32;
             if count == 0 {
@@ -198,28 +211,27 @@ impl<'a> Fragment<'a> {
             let single = count == 1;
             out.u32(if single { 0x0100_0b05 } else { 0x0100_0f01 });
             out.u32(count);
-            out.u32(offset as u32);
+            out.u32(offset);
+            offset = self.second_offset;
             let last = match self.mode {
                 AudioMode::Roll { final_duration } if roll => final_duration,
                 _ => None,
             };
             for (i, s) in run.samples.iter().enumerate() {
                 let flags = if s.sync { 0x0200_0000 } else { 0x0101_0000 };
-                if single {
-                    out.u32(flags);
-                }
-                let final_entry = i + 1 == run.samples.len();
-                out.u32(if final_entry {
+                let duration = if i + 1 == run.samples.len() {
                     last.unwrap_or(s.duration)
                 } else {
                     s.duration
-                });
-                out.u32(s.data.len() as u32);
-                if !single {
-                    out.u32(flags);
-                }
-                out.u32(s.cts as u32);
-                offset += s.data.len();
+                };
+                let size = s.data.len() as u32;
+                // Emit a whole entry with a single bounds or capacity check.
+                let words = if single {
+                    [flags, duration, size, s.cts as u32]
+                } else {
+                    [duration, size, flags, s.cts as u32]
+                };
+                out.put(words.map(u32::to_be_bytes).as_flattened());
             }
             if roll {
                 out.atom(b"sbgp", ROLL_SIZE);

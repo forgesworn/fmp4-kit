@@ -8,20 +8,20 @@ mode pulls in a third-party crate.
 ## Local verification on 16 December 2026
 
 Rust 1.94.1 on Apple M1. The source digest printed by the target script was
-`9b60851c0914aa56626a9c9ef6bd680e334bb74c3ee8a4479537c1157bd8e34e`.
+`65a8cff98af571b2d0bdb3dea83fd37664980e4854d29145457cfef938e72505`.
 Each cell covers both feature modes. A compile result means an optimised
 object and Rust library were emitted. It establishes neither final application
 linking nor the performance of the target device.
 
 | Family | Targets | Additional build | Execution evidence |
 | --- | --- | --- | --- |
-| macOS | Apple ARM64 | Apple M1 | Nine shared wire checks ran in both baseline modes |
+| macOS | Apple ARM64 | Apple M1 | Ten shared wire checks ran in both baseline modes |
 | iOS | ARM64 device and ARM64 simulator | | Compiled |
 | Android | ARM64, ARMv7, x86, x86-64 | | Compiled |
 | GNU/Linux | ARM64, i686, x86-64 | x86-64-v3 | Compiled |
 | Windows GNU | x86-64 | x86-64-v3 | Compiled |
 | Bare metal | Thumb v7E-M | | Compiled |
-| WebAssembly | wasm32-unknown-unknown | SIMD128 | Nine shared checks ran in Node in all four builds |
+| WebAssembly | wasm32-unknown-unknown | SIMD128 | Ten shared checks ran in Node in all four builds |
 | RISC-V | RV32IMAC bare metal and RV64GC Linux | | Compiled |
 
 There were 30 baseline and eight additional builds. The installed-target run
@@ -31,9 +31,11 @@ were checked against the installed toolchain manifest. Both staging areas
 were removed. No system toolchain was changed.
 
 The native socket adapter also passed tests for short writes, interruptions,
-would-block, invalid counts, a closed pipe and zero progress. Native Cargo
-tests covered the release build and the allocator-free debug build. The test
-harness itself uses the standard library.
+would-block, invalid counts, a closed pipe and zero progress. The mixed
+fixture needed one call through a simulated eight-buffer sink with packed
+audio and three with fully borrowed samples. Native Cargo tests covered
+the release build and the allocator-free debug build. The test harness
+itself uses the standard library.
 
 ## Reproduce
 

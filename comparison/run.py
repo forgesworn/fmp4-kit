@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import socket
 import subprocess
 import sys
 from statistics import median
@@ -140,14 +141,99 @@ def delivery(output):
             print(name, "median", median(means), "rounds", *means)
 
 
+def mixed_summary(rows, names, rounds, comparable):
+    if len(rows) != rounds * len(names):
+        raise ValueError("incomplete mixed comparison")
+    for name in names:
+        values = [rows[i, name] for i in range(rounds)]
+        wins = ""
+        if name in comparable:
+            lower = sum(v < rows[i, "Sapflow"] for i, v in enumerate(values))
+            wins = f"lower than Sapflow in {lower}/{rounds}"
+        print(name, "median", median(values), "range", min(values), max(values),
+              wins, "rounds", *values)
+
+
+def mixed_socket(command, capacity):
+    sender, receiver = socket.socketpair()
+    with sender, receiver:
+        if capacity:
+            sender.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, capacity)
+            receiver.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, capacity)
+        buffers = (sender.getsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF),
+                   receiver.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF))
+        # Drain one untimed probe before handing both endpoints to Rust.
+        size = 66116
+        sender.setblocking(False)
+        accepted = sender.send(bytes(size))
+        sender.setblocking(True)
+        receiver.settimeout(5)
+        left = accepted
+        while left:
+            data = receiver.recv(left)
+            if not data:
+                raise ValueError("socket closed during probe")
+            left -= len(data)
+        receiver.settimeout(None)
+        print(command, "request", capacity or "default", "actual buffers", buffers,
+              "first write", accepted, "/", size, flush=True)
+        if command == "serial" and accepted != size:
+            raise ValueError("serial send needs space for one mixed part")
+        trial = subprocess.run([BINARY, command], cwd=ROOT, stdin=sender, stdout=receiver,
+                               stderr=subprocess.PIPE, text=True, timeout=90)
+        if trial.returncode:
+            raise RuntimeError(trial.stderr)
+        rows = {}
+        for line in trial.stderr.splitlines():
+            case, length, n, i, name, ns = line.split()
+            key = int(i), name
+            if case != "mixed" or int(length) != size or n != "128" or key in rows:
+                raise ValueError(f"invalid mixed socket trial {line}")
+            rows[key] = int(ns)
+        return rows
+
+
+def mixed():
+    print("Mixed stage timings, batch means in ns per part")
+    rows = {}
+    for line in run(BINARY, "mixed").decode().splitlines():
+        i, name, ns = line.split()
+        if (int(i), name) in rows:
+            raise ValueError(f"duplicate stage {line}")
+        rows[int(i), name] = int(ns)
+    mixed_summary(rows, ["Sapflow", "Owned", "Reused", "Packed", "Header", "Copy"],
+                  12, {"Owned", "Reused"})
+    if os.name != "posix":
+        print("Skipping Unix sockets on this host")
+        return
+    print("Mixed socket timings, batch means in ns per verified part")
+    profiles = [("socket", None), ("socket", 128 * 1024), ("serial", 128 * 1024)]
+    results = {p: {} for p in profiles}
+    for profile in profiles + profiles[::-1]:
+        rows = results[profile]
+        offset = 10 if rows else 0
+        for (i, name), ns in mixed_socket(*profile).items():
+            rows[i + offset, name] = ns
+    for profile, rows in results.items():
+        print("Profile", *profile)
+        names = ["Sapflow", "Owned", "Reused", "Vectored", "Packed"]
+        mixed_summary(rows, names, 20, names[1:])
+
+
 def main():
     options = sys.argv[1:]
-    if any(s not in {"--media", "--bench", "--delivery"} for s in options):
-        sys.exit("usage: python3 comparison/run.py [--media] [--bench] [--delivery]")
+    if any(s not in {"--media", "--bench", "--delivery", "--mixed"} for s in options):
+        sys.exit("usage: python3 comparison/run.py [--media] [--bench] [--delivery] [--mixed]")
     compile_comparison()
     print(run(BINARY, "check").decode().strip())
     if "--media" in options:
         media()
+    if "--mixed" in options:
+        if hasattr(os, "getloadavg"):
+            print("load averages", os.getloadavg(), flush=True)
+        mixed()
+        if hasattr(os, "getloadavg"):
+            print("load averages", os.getloadavg())
     if "--delivery" in options:
         print("load averages", os.getloadavg(), flush=True)
         delivery(run(BINARY, "delivery"))

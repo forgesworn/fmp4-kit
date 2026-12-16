@@ -1,8 +1,9 @@
 //! Bounded, connected local socket pair. No listening port or media files.
-use super::{AudioMode, Fragment, TrackRun, baseline, black_box, equal, old};
+use super::{AudioMode, Fragment, TrackRun, baseline, black_box, candidate, equal, old};
 use std::{
     io::{Read, Write},
-    os::unix::net::UnixStream,
+    net::Shutdown,
+    os::{fd::AsFd, unix::net::UnixStream},
     thread,
     time::{Duration, Instant},
 };
@@ -15,6 +16,30 @@ enum Writer {
     Sapflow,
     Reused,
     Vectored,
+    Packed,
+    Owned,
+}
+
+struct Receiver {
+    socket: UnixStream,
+    expected: Vec<u8>,
+    data: Vec<u8>,
+}
+
+impl Receiver {
+    fn receive(&mut self, seq: u32) {
+        self.expected[20..24].copy_from_slice(&seq.to_be_bytes());
+        self.socket.read_exact(&mut self.data).unwrap();
+        equal("socket receipt", &self.expected, &self.data);
+    }
+
+    fn finish(&mut self) {
+        assert_eq!(
+            self.socket.read(&mut [0]).unwrap(),
+            0,
+            "unexpected trailing data"
+        );
+    }
 }
 
 pub(super) fn measure(
@@ -22,25 +47,35 @@ pub(super) fn measure(
     sap: &[old::TrackRun<'_>],
     kit: &[TrackRun<'_>],
     mode: AudioMode,
+    command: &str,
 ) {
     use Writer::*;
-    let mut expected = baseline(0, sap, mode).to_vec();
+    let inherited = command != "delivery";
+    let expected = baseline(0, sap, mode).to_vec();
     let size = expected.len();
     let count: u32 = match size {
         0..=4096 => 512,
         4097..=100_000 => 128,
         _ => 32,
     };
-    let orders = [
-        [Sapflow, Reused, Vectored],
-        [Vectored, Reused, Sapflow],
-        [Reused, Vectored, Sapflow],
-        [Sapflow, Vectored, Reused],
-        [Vectored, Sapflow, Reused],
-        [Reused, Sapflow, Vectored],
-    ];
+    let writers: &[Writer] = if inherited {
+        &[Sapflow, Reused, Vectored, Packed, Owned]
+    } else {
+        &[Sapflow, Reused, Vectored]
+    };
+    let rounds = writers.len() * 2;
+    let batches = writers.len() * rounds;
     let timeout = Some(Duration::from_secs(10));
-    let (mut send, mut recv) = UnixStream::pair().unwrap();
+    // For the buffer comparison Python configures both ends before passing
+    // them as standard input/output. No platform socket bindings in the kit.
+    let (mut send, recv) = if inherited {
+        (
+            UnixStream::from(std::io::stdin().as_fd().try_clone_to_owned().unwrap()),
+            UnixStream::from(std::io::stdout().as_fd().try_clone_to_owned().unwrap()),
+        )
+    } else {
+        UnixStream::pair().unwrap()
+    };
     for socket in [&send, &recv] {
         socket.set_read_timeout(timeout).unwrap();
         socket.set_write_timeout(timeout).unwrap();
@@ -50,55 +85,89 @@ pub(super) fn measure(
     check[20..24].copy_from_slice(&count.to_be_bytes());
     equal("sequence position", &baseline(count, sap, mode), &check);
     let warmup = 8;
-    let reader = thread::spawn(move || {
-        let mut data = vec![0; size];
-        for _ in 0..orders.len() * 3 {
-            for n in [warmup, count] {
-                for seq in 1..=n {
-                    expected[20..24].copy_from_slice(&seq.to_be_bytes());
-                    recv.read_exact(&mut data).unwrap();
-                    equal("socket receipt", &expected, &data);
+    let mut local = Some(Receiver {
+        socket: recv,
+        expected,
+        data: vec![0; size],
+    });
+    // Serial mode requires a full part to fit the socket. It removes the hand-off
+    // between threads and measures a send followed by an immediate verified read.
+    let reader = (command != "serial").then(|| {
+        let mut receiver = local.take().unwrap();
+        thread::spawn(move || {
+            for _ in 0..batches {
+                for n in [warmup, count] {
+                    for seq in 1..=n {
+                        receiver.receive(seq);
+                    }
+                    receiver.socket.write_all(&[1]).unwrap();
                 }
-                recv.write_all(&[1]).unwrap();
             }
-        }
-        assert_eq!(recv.read(&mut [0]).unwrap(), 0, "unexpected trailing data");
+            receiver.finish();
+        })
     });
     let mut scratch = vec![0; size];
     let mut header = vec![0; Fragment::new(0, kit, mode).unwrap().header_len()];
-    for (round, order) in orders.into_iter().enumerate() {
+    let mut packed = vec![0; Fragment::new(0, kit, mode).unwrap().packed_audio_len()];
+    for round in 0..rounds {
+        let mut order = writers.to_vec();
+        order.rotate_left(round % writers.len());
+        if round >= writers.len() {
+            order.reverse();
+        }
         for writer in order {
             for n in [warmup, count] {
                 let timer = Instant::now();
                 for seq in 1..=n {
+                    let fragment =
+                        || Fragment::new(black_box(seq), black_box(kit), black_box(mode)).unwrap();
                     match writer {
                         Sapflow => send
                             .write_all(&baseline(black_box(seq), black_box(sap), black_box(mode)))
                             .unwrap(),
+                        Owned => send
+                            .write_all(&candidate(black_box(seq), black_box(kit), black_box(mode)))
+                            .unwrap(),
+                        Packed => {
+                            let f = fragment();
+                            let mut parts = f.parts_with_packed_audio(&mut packed).unwrap();
+                            vectored::drain(&mut send, &mut parts).unwrap();
+                        }
                         Reused => {
-                            let f = Fragment::new(black_box(seq), black_box(kit), black_box(mode))
-                                .unwrap();
+                            let f = fragment();
                             send.write_all(f.write_into(&mut scratch).unwrap()).unwrap();
                         }
                         Vectored => {
-                            let f = Fragment::new(black_box(seq), black_box(kit), black_box(mode))
-                                .unwrap();
+                            let f = fragment();
                             let mut parts = f.parts(&mut header).unwrap();
                             vectored::drain(&mut send, &mut parts).unwrap();
                         }
                     }
+                    if let Some(receiver) = &mut local {
+                        receiver.receive(seq);
+                    }
                 }
-                let mut ack = [0];
-                send.read_exact(&mut ack).unwrap();
+                if reader.is_some() {
+                    let mut ack = [0];
+                    send.read_exact(&mut ack).unwrap();
+                    assert_eq!(ack, [1]);
+                }
                 let elapsed = timer.elapsed().as_nanos();
-                assert_eq!(ack, [1]);
                 if n == count {
                     let mean = elapsed / u128::from(n);
-                    println!("{case} {size} {n} {round} {writer:?} {mean}");
+                    if inherited {
+                        eprintln!("{case} {size} {n} {round} {writer:?} {mean}");
+                    } else {
+                        println!("{case} {size} {n} {round} {writer:?} {mean}");
+                    }
                 }
             }
         }
     }
-    drop(send);
-    reader.join().unwrap();
+    send.shutdown(Shutdown::Write).unwrap();
+    if let Some(reader) = reader {
+        reader.join().unwrap();
+    } else {
+        local.unwrap().finish();
+    }
 }

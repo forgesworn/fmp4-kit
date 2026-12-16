@@ -427,6 +427,101 @@ fn partial_writes_preserve_bytes_and_borrowed_storage() {
 }
 
 #[cfg_attr(test, test)]
+fn packed_audio_keeps_video_borrowed_in_both_track_orders() {
+    let silence = Sample { data: &[], ..FRAME };
+    let audio_samples = [
+        FRAME,
+        silence,
+        Sample {
+            data: &[4, 5],
+            ..FRAME
+        },
+    ];
+    let video_samples = [
+        silence,
+        Sample {
+            data: &[6, 7],
+            ..FRAME
+        },
+        FRAME,
+    ];
+    let audio = TrackRun {
+        samples: &audio_samples,
+        ..AUDIO
+    };
+    let video = TrackRun {
+        track: Track::Video,
+        samples: &video_samples,
+        ..AUDIO
+    };
+    let empty = TrackRun {
+        samples: &[],
+        ..AUDIO
+    };
+    let silent = TrackRun {
+        samples: &[silence],
+        ..AUDIO
+    };
+    // The header and AAC share a slice only when audio precedes video.
+    for (runs, chunks_expected, audio_bytes, audio_tail) in [
+        ([video, empty, audio], 4, 5, true),
+        ([audio, empty, video], 3, 5, false),
+        ([empty, audio, empty], 1, 5, false),
+        ([video, empty, empty], 3, 0, false),
+        ([video, silent, empty], 3, 0, false),
+        ([silent, empty, empty], 1, 0, false),
+    ] {
+        let f = Fragment::new(42, &runs, ROLL).unwrap();
+        let mut full = [0; 512];
+        let expected = f.write_into(&mut full).unwrap();
+        let required = f.header_len() + audio_bytes;
+        assert_eq!(f.packed_audio_len(), required);
+        let mut scratch = [0xcc; 512];
+        assert_eq!(
+            f.parts_with_packed_audio(&mut scratch[..required - 1])
+                .unwrap_err(),
+            Error::Capacity { required }
+        );
+        assert_eq!(scratch, [0xcc; 512]);
+        let start = f.parts_with_packed_audio(&mut scratch).unwrap();
+        let chunks: Vec<_> = start.chunks().collect();
+        assert_eq!(chunks.len(), chunks_expected);
+        if chunks_expected > 1 {
+            assert!(core::ptr::eq(chunks[1], video_samples[1].data));
+            assert!(core::ptr::eq(chunks[2], video_samples[2].data));
+        }
+        if audio_bytes != 0 {
+            let buf = if audio_tail {
+                chunks[3]
+            } else {
+                &chunks[0][f.header_len()..]
+            };
+            assert_eq!(buf, &[1, 2, 3, 4, 5]);
+            assert!(!core::ptr::eq(buf.as_ptr(), audio_samples[0].data.as_ptr()));
+        }
+        for split in 0..=expected.len() {
+            let mut part = start.clone();
+            part.advance(split).unwrap();
+            assert_eq!(part.remaining(), expected.len() - split);
+            assert_eq!(part.advance(part.remaining() + 1), Err(Error::Progress));
+            assert!(
+                part.chunks()
+                    .flatten()
+                    .copied()
+                    .eq(expected[split..].iter().copied())
+            );
+        }
+        let mut part = start;
+        for byte in expected {
+            assert_eq!(part.chunks().next().unwrap()[0], *byte);
+            part.advance(1).unwrap();
+        }
+        assert_eq!(part.chunks().count(), 0);
+        assert_eq!(scratch[required..], [0xcc; 512][required..]);
+    }
+}
+
+#[cfg_attr(test, test)]
 fn zero_payload_fragment_has_only_a_header() {
     let runs = [TrackRun {
         samples: &[Sample { data: &[], ..FRAME }],
@@ -454,6 +549,7 @@ fn main() -> std::process::ExitCode {
         init_sizing_topology_and_fixed_width_time_fields,
         config_and_edit_checks,
         partial_writes_preserve_bytes_and_borrowed_storage,
+        packed_audio_keeps_video_borrowed_in_both_track_orders,
         zero_payload_fragment_has_only_a_header,
     ];
     for check in checks {
