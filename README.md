@@ -65,6 +65,29 @@ data. Choose the path using measurements for the intended transport.
 
 ### Mixed audio and video
 
+For an ordinary live part with video first, `mixed_header` takes two non-empty
+slices in the producer's own frame format. With `alloc` enabled, it writes
+the prefix while visiting each frame once, without staging a descriptor
+array. It returns the header and full fragment length. Keep the payload
+buffers in video then audio order. Use `Fragment` for edited recordings,
+other track orders and caller-owned output.
+
+```rust
+# #[cfg(feature = "alloc")]
+# {
+use fmp4_kit::{mixed_header, Sample};
+
+struct Frame { ticks: u32, key: bool, bytes: Vec<u8> }
+let video = [Frame { ticks: 3000, key: true, bytes: vec![1, 2] }];
+let audio = [Frame { ticks: 1024, key: true, bytes: vec![3] }];
+let (header, total) = mixed_header(1, 90000, &video, 48000, &audio, |f| Sample {
+    duration: f.ticks, sync: f.key, cts: 0, data: &f.bytes,
+})?;
+assert_eq!(header.len() + 3, total);
+# }
+# Ok::<(), fmp4_kit::Error>(())
+```
+
 If small AAC units use too many buffers for the sink, give
 `fragment.parts_with_packed_audio(&mut scratch)?` at least
 `fragment.packed_audio_len()` bytes. Use the same `chunks()` and `advance()`

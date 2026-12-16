@@ -156,6 +156,70 @@ fn two_tracks_header_and_borrowed_slices_agree_with_contiguous_output() {
 }
 
 #[cfg_attr(test, test)]
+fn mixed_header_tracks_the_original_samples_in_order() {
+    let video = [
+        Sample {
+            duration: 3000,
+            cts: -3000,
+            sync: false,
+            data: &[8, 9, 10],
+        },
+        Sample {
+            duration: 3001,
+            cts: i32::MAX,
+            sync: true,
+            data: &[],
+        },
+    ];
+    let audio = [FRAME; 21];
+    for pictures in [&video[..1], &video[..]] {
+        for units in [&audio[..1], &audio[..10], &audio[..]] {
+            let runs = [
+                TrackRun {
+                    track: Track::Video,
+                    base_time: u64::MAX,
+                    samples: pictures,
+                },
+                TrackRun {
+                    track: Track::Audio,
+                    base_time: 1 << 33,
+                    samples: units,
+                },
+            ];
+            let f = Fragment::new(u32::MAX, &runs, AudioMode::Standard).unwrap();
+            let mut dst = vec![0; f.encoded_len()];
+            let bytes = f.write_into(&mut dst).unwrap();
+            assert_eq!(word(bytes, 84) as usize, f.header_len());
+            assert_eq!(
+                word(bytes, 148 + pictures.len() * 16) as usize,
+                f.header_len() + 3
+            );
+            #[cfg(feature = "alloc")]
+            {
+                let mut order = Vec::new();
+                let (header, len) =
+                    mixed_header(u32::MAX, u64::MAX, pictures, 1 << 33, units, |s| {
+                        order.push(s.duration);
+                        *s
+                    })
+                    .unwrap();
+                assert!(
+                    order
+                        .into_iter()
+                        .eq(pictures.iter().chain(units).map(|s| s.duration))
+                );
+                assert_eq!(len, bytes.len());
+                assert_eq!(header, bytes[..f.header_len()]);
+            }
+        }
+    }
+    #[cfg(feature = "alloc")]
+    for (v, a) in [(&video[..0], &audio[..]), (&video[..], &audio[..0])] {
+        assert_eq!(mixed_header(0, 0, v, 0, a, |s| *s), Err(Error::Empty));
+    }
+}
+
+#[cfg_attr(test, test)]
 fn refusal_does_not_partially_write() {
     let f = Fragment::new(3, &[AUDIO], ROLL).unwrap();
     let mut b = [7; 32];
@@ -258,6 +322,18 @@ fn length_and_signed_offset_limits_precede_payload_allocation() {
         Error::Overflow
     );
     assert!(Fragment::new(1, &[AUDIO, half], ROLL).is_ok());
+    #[cfg(feature = "alloc")]
+    {
+        assert_eq!(
+            mixed_header(1, 0, half.samples, 0, AUDIO.samples, |s| *s),
+            Err(Error::Overflow)
+        );
+        assert_eq!(
+            mixed_header(1, 0, AUDIO.samples, 0, &frames, |s| *s),
+            Err(Error::Overflow)
+        );
+        assert!(mixed_header(1, 0, AUDIO.samples, 0, half.samples, |s| *s).is_ok());
+    }
 }
 
 #[cfg_attr(test, test)]
@@ -603,6 +679,7 @@ fn main() -> std::process::ExitCode {
     let checks: &[fn()] = &[
         single_aac_with_first_sample_flags,
         two_tracks_header_and_borrowed_slices_agree_with_contiguous_output,
+        mixed_header_tracks_the_original_samples_in_order,
         refusal_does_not_partially_write,
         invalid_runs_and_eof_are_explicit_errors,
         length_and_signed_offset_limits_precede_payload_allocation,
