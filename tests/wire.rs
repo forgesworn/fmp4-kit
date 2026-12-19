@@ -691,6 +691,7 @@ fn main() -> std::process::ExitCode {
         explicit_empty_fragment,
         indexed_passthrough_keeps_media_clock_and_config,
         opus_headers_use_the_live_packet_clock_and_channel_mapping,
+        odd_and_even_multi_sample_runs_preserve_wire_layout_and_trim,
     ];
     for check in checks {
         check();
@@ -745,4 +746,109 @@ fn opus_headers_use_the_live_packet_clock_and_channel_mapping() {
         ),
         Err(Error::Config)
     ));
+}
+
+#[cfg_attr(test, test)]
+fn odd_and_even_multi_sample_runs_preserve_wire_layout_and_trim() {
+    let payload_v = [0x41u8; 7];
+    let payload_a = [0x71u8; 5];
+    for (vc, ac) in [(1usize, 1usize), (2, 3), (3, 2), (17, 24), (24, 17)] {
+        let video: Vec<_> = (0..vc)
+            .map(|i| Sample {
+                duration: 3000 + i as u32,
+                cts: if i % 2 == 0 { 0 } else { -900 },
+                sync: i == 0 || i % 5 == 0,
+                data: &payload_v[..(i % payload_v.len())],
+            })
+            .collect();
+        let audio: Vec<_> = (0..ac)
+            .map(|i| Sample {
+                duration: 1024,
+                cts: 0,
+                sync: true,
+                data: &payload_a[..(i % payload_a.len())],
+            })
+            .collect();
+        let runs = [
+            TrackRun {
+                track: Track::Video,
+                base_time: 90_000,
+                samples: &video,
+            },
+            TrackRun {
+                track: Track::Audio,
+                base_time: 48_000,
+                samples: &audio,
+            },
+        ];
+        for mode in [
+            AudioMode::Standard,
+            ROLL,
+            AudioMode::Roll {
+                final_duration: Some(576),
+            },
+        ] {
+            let f = Fragment::new(9, &runs, mode).unwrap();
+            let mut full = vec![0; f.encoded_len()];
+            let wire = f.write_into(&mut full).unwrap();
+            let mut hdr = vec![0; f.header_len()];
+            let prefix = f.write_header(&mut hdr).unwrap();
+            assert_eq!(prefix, &wire[..f.header_len()]);
+            #[cfg(feature = "alloc")]
+            {
+                assert_eq!(f.to_vec().unwrap(), wire);
+                assert_eq!(f.header_vec().unwrap(), prefix);
+                if mode == AudioMode::Standard {
+                    let (mh, total) =
+                        mixed_header(9, 90_000, &video, 48_000, &audio, |s| *s).unwrap();
+                    assert_eq!(total, wire.len());
+                    assert_eq!(mh, prefix);
+                }
+            }
+            // Check every audio sample's duration (especially final trim on odd/even/single counts).
+            let video_traf_len = word(wire, 24) as usize;
+            let audio_traf = 24 + video_traf_len;
+            let audio_entries = audio_traf + 64;
+            for i in 0..ac {
+                let dur = if ac == 1 {
+                    word(wire, audio_entries + 4)
+                } else {
+                    word(wire, audio_entries + i * 16)
+                };
+                let expected = if i + 1 == ac
+                    && matches!(
+                        mode,
+                        AudioMode::Roll {
+                            final_duration: Some(576)
+                        }
+                    ) {
+                    576
+                } else {
+                    1024
+                };
+                assert_eq!(dur, expected);
+            }
+            // Verify Parts::chunks fold() and next() agree on borrowed and packed cursors.
+            let mut pbuf = vec![0; f.header_len()];
+            let parts = f.parts(&mut pbuf).unwrap();
+            let mut via_next = Vec::new();
+            for chunk in parts.chunks() {
+                via_next.extend_from_slice(chunk);
+            }
+            let mut via_fold = Vec::new();
+            parts.chunks().for_each(|c| via_fold.extend_from_slice(c));
+            assert_eq!(via_next, wire);
+            assert_eq!(via_fold, wire);
+            assert_eq!(
+                parts.chunks().count(),
+                parts.chunks().collect::<Vec<_>>().len()
+            );
+
+            let mut pkbuf = vec![0; f.packed_audio_len()];
+            let packed = f.parts_with_packed_audio(&mut pkbuf).unwrap();
+            let mut pk_fold = Vec::new();
+            packed.chunks().for_each(|c| pk_fold.extend_from_slice(c));
+            assert_eq!(pk_fold, wire);
+        }
+    }
 }
