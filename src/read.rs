@@ -129,12 +129,14 @@ struct RawBox<'a> {
     kind: [u8; 4],
     total_len: usize,
     body: &'a [u8],
+    to_eof: bool,
 }
 
 fn next_box<'a>(reader: &mut Reader<'a>) -> Result<RawBox<'a>, Error> {
     let start_len = reader.remaining();
     let size32 = reader.u32()?;
     let kind = reader.take_array::<4>()?;
+    let to_eof = size32 == 0;
     let (header_len, total_len) = match size32 {
         0 => (8usize, start_len),
         1 => {
@@ -165,6 +167,7 @@ fn next_box<'a>(reader: &mut Reader<'a>) -> Result<RawBox<'a>, Error> {
         kind,
         total_len,
         body,
+        to_eof,
     })
 }
 
@@ -586,6 +589,9 @@ impl<'a> Iterator for SampleSlices<'a> {
 
 /// Parse an initialisation segment (`ftyp` + `moov`), rejecting trailing bytes.
 pub fn parse_init(input: &[u8]) -> Result<ParsedInit<'_>, Error> {
+    if input.len() > MAX_INIT_BYTES {
+        return Err(Error::LimitExceeded);
+    }
     let (init, rest) = parse_init_prefix(input)?;
     if !rest.is_empty() {
         return Err(Error::InvalidFormat);
@@ -606,6 +612,7 @@ fn parse_init_window<'a>(
     window: &'a [u8],
     full: &'a [u8],
 ) -> Result<(ParsedInit<'a>, &'a [u8]), Error> {
+    let window_truncated = full.len() > window.len();
     let mut reader = Reader::new(window);
     let mut boxes = 0usize;
     let ftyp_box = loop {
@@ -614,6 +621,9 @@ fn parse_init_window<'a>(
             return Err(Error::LimitExceeded);
         }
         let b = next_box(&mut reader)?;
+        if window_truncated && b.to_eof {
+            return Err(Error::LimitExceeded);
+        }
         if matches!(&b.kind, b"free" | b"skip") {
             continue;
         }
@@ -630,6 +640,9 @@ fn parse_init_window<'a>(
             return Err(Error::LimitExceeded);
         }
         let b = next_box(&mut reader)?;
+        if window_truncated && b.to_eof {
+            return Err(Error::LimitExceeded);
+        }
         if matches!(&b.kind, b"free" | b"skip") {
             continue;
         }
@@ -1288,14 +1301,30 @@ fn parse_opus_entry(body: &[u8], depth: usize) -> Result<TrackCodec<'_>, Error> 
         return Err(Error::InvalidFormat);
     }
     let channels = dr.u8()?;
+    if channels == 0 {
+        return Err(Error::InvalidFormat);
+    }
     let pre_skip = dr.u16()?;
     let input_sample_rate = dr.u32()?;
     let output_gain = dr.i16()?;
     let channel_mapping_family = dr.u8()?;
     if channel_mapping_family != 0 {
-        let _stream_count = dr.u8()?;
-        let _coupled_count = dr.u8()?;
-        dr.skip(usize::from(channels))?;
+        let stream_count = dr.u8()?;
+        let coupled_count = dr.u8()?;
+        if stream_count == 0 || coupled_count > stream_count {
+            return Err(Error::InvalidFormat);
+        }
+        let decoded = u16::from(stream_count) + u16::from(coupled_count);
+        if decoded > 255 {
+            return Err(Error::InvalidFormat);
+        }
+        let mapping = dr.take(usize::from(channels))?;
+        if mapping
+            .iter()
+            .any(|&idx| idx != 255 && u16::from(idx) >= decoded)
+        {
+            return Err(Error::InvalidFormat);
+        }
     }
     Ok(TrackCodec::Opus(OpusConfig {
         channels,

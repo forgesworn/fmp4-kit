@@ -410,3 +410,87 @@ fn rejects_truncation_trailing_junk_bad_offsets_and_limits() {
         assert!(MAX_FRAGMENT_BYTES >= 1024);
     }
 }
+
+#[test]
+fn rejects_invalid_dops_channels_and_oversized_init() {
+    use fmp4_kit::read::MAX_INIT_BYTES;
+
+    let build_opus_init = |dops_body: &[u8]| {
+        let ftyp = make_box(b"ftyp", b"iso5\0\0\0\x01iso5");
+        let mut mvhd_body = vec![0u8; 96];
+        mvhd_body[8..12].copy_from_slice(&1000u32.to_be_bytes());
+        let mvhd = make_full_box(b"mvhd", 0, 0, &mvhd_body);
+
+        let mut tkhd_body = vec![0u8; 80];
+        tkhd_body[8..12].copy_from_slice(&2u32.to_be_bytes());
+        let tkhd = make_full_box(b"tkhd", 0, 7, &tkhd_body);
+
+        let mut mdhd_body = vec![0u8; 20];
+        mdhd_body[8..12].copy_from_slice(&48_000u32.to_be_bytes());
+        let mdhd = make_full_box(b"mdhd", 0, 0, &mdhd_body);
+
+        let mut hdlr_body = vec![0u8; 21];
+        hdlr_body[4..8].copy_from_slice(b"soun");
+        let hdlr = make_full_box(b"hdlr", 0, 0, &hdlr_body);
+
+        let dops = make_box(b"dOps", dops_body);
+        let mut opus_body = vec![0u8; 28];
+        opus_body.extend_from_slice(&dops);
+        let opus = make_box(b"Opus", &opus_body);
+
+        let mut stsd_body = 1u32.to_be_bytes().to_vec();
+        stsd_body.extend_from_slice(&opus);
+        let stsd = make_full_box(b"stsd", 0, 0, &stsd_body);
+        let stbl = make_box(b"stbl", &stsd);
+        let minf = make_box(b"minf", &stbl);
+        let mut mdia = mdhd;
+        mdia.extend_from_slice(&hdlr);
+        mdia.extend_from_slice(&minf);
+        let mdia = make_box(b"mdia", &mdia);
+        let mut trak = tkhd;
+        trak.extend_from_slice(&mdia);
+        let trak = make_box(b"trak", &trak);
+        let mut moov = mvhd;
+        moov.extend_from_slice(&trak);
+        let moov = make_box(b"moov", &moov);
+
+        let mut wire = ftyp;
+        wire.extend_from_slice(&moov);
+        wire
+    };
+
+    // Output channel count 0 is invalid.
+    let zero_ch = build_opus_init(&[0, 0, 0, 0, 0, 0, 0xbb, 0x80, 0, 0, 0]);
+    assert_eq!(parse_init(&zero_ch), Err(Error::InvalidFormat));
+
+    // Family 1 with stream_count = 0 is invalid.
+    let zero_streams = build_opus_init(&[0, 2, 0, 0, 0, 0, 0xbb, 0x80, 0, 0, 1, 0, 0, 0, 1]);
+    assert_eq!(parse_init(&zero_streams), Err(Error::InvalidFormat));
+
+    // Family 1 with coupled_count > stream_count is invalid.
+    let bad_coupled = build_opus_init(&[0, 2, 0, 0, 0, 0, 0xbb, 0x80, 0, 0, 1, 1, 2, 0, 1]);
+    assert_eq!(parse_init(&bad_coupled), Err(Error::InvalidFormat));
+
+    // Family 1 with channel mapping referencing nonexistent decoded channel is invalid.
+    let bad_map = build_opus_init(&[0, 2, 0, 0, 0, 0, 0xbb, 0x80, 0, 0, 1, 1, 1, 0, 2]);
+    assert_eq!(parse_init(&bad_map), Err(Error::InvalidFormat));
+
+    // Valid family 1 dOps (2 channels, 1 coupled stream, channels [0, 1]) succeeds.
+    let valid_f1 = build_opus_init(&[0, 2, 0, 0, 0, 0, 0xbb, 0x80, 0, 0, 1, 1, 1, 0, 1]);
+    let parsed = parse_init(&valid_f1).expect("valid family 1 dOps");
+    assert_eq!(parsed.track_count(), 1);
+
+    // Oversized init rejected.
+    let oversized = vec![0u8; MAX_INIT_BYTES + 1];
+    assert_eq!(parse_init(&oversized), Err(Error::LimitExceeded));
+
+    // size=0 moov crossing the init prefix window is rejected with LimitExceeded.
+    let mut size_zero_cross = make_box(b"ftyp", b"iso5\0\0\0\x01iso5");
+    size_zero_cross.extend_from_slice(&0u32.to_be_bytes());
+    size_zero_cross.extend_from_slice(b"moov");
+    size_zero_cross.resize(MAX_INIT_BYTES + 32, 0);
+    assert_eq!(
+        parse_init_prefix(&size_zero_cross),
+        Err(Error::LimitExceeded)
+    );
+}
