@@ -145,11 +145,50 @@ ignored. A fragment with no samples, duplicate non-empty tracks, a box over
 32 bits or a track offset over signed 32 bits returns an error. Use
 `Fragment::empty(sequence)` explicitly for Sapflow-compatible empty parts.
 
-This release excludes MP4 parsing, arbitrary tracks, codecs beyond this
-profile, encryption, extended sizes, playlist policy, recording recovery and
+This release excludes arbitrary tracks, codecs beyond this
+profile, encryption, playlist policy, recording recovery and
 I/O. The design follows the [ISO BMFF byte stream structure](https://www.w3.org/TR/mse-byte-stream-format-isobmff/)
 and targets Sapflow's emitted bytes. Full conformance and device acceptance
 remain open.
+
+## Reading parts and initialisation segments
+
+The `read` module parses `ftyp` + `moov` initialisation segments and `moof` +
+`mdat` fragments without heap allocation or `alloc` (`parse_init`,
+`parse_init_prefix`, `parse_fragment`, `parse_fragment_prefix`). All returned
+metadata and sample slices borrow directly from the caller's buffer.
+
+Bounds enforced before returning or iterating: box nesting depth (`MAX_BOX_DEPTH`
+8), container child count (`MAX_BOXES_PER_CONTAINER` 128), init window
+(`MAX_INIT_BYTES` 256 KiB), fragment size (`MAX_FRAGMENT_BYTES` 64 MiB), tracks
+(`MAX_TRACKS` 16), track fragments (`MAX_TRAFS` 16), track runs
+(`MAX_TRUNS_PER_TRAF` 8), samples per run (`MAX_SAMPLES_PER_TRUN` 65,536) and
+`avcC` parameter sets (`MAX_AVCC_PARAM_SETS` 32). `ParsedFragment::sample_slices`
+validates every offset and sample length against `mdat` before yielding slices.
+
+```rust
+use fmp4_kit::read::{TrackCodec, parse_fragment, parse_init};
+use fmp4_kit::{Aac, AudioMode, Fragment, Init, Presentation, Sample, Track, TrackRun};
+
+let audio = Aac::new(48_000, 2)?;
+let mut init_buf = [0u8; 1024];
+let init_bytes = Init::new(None, Some(audio), Presentation::Live)?.write_into(&mut init_buf)?;
+let parsed_init = parse_init(init_bytes)?;
+let track = parsed_init.track(Track::Audio as u32).unwrap();
+assert!(matches!(track.codec, TrackCodec::Aac(_)));
+
+let frames = [Sample { duration: 1024, cts: 0, sync: true, data: &[1, 2, 3] }];
+let runs = [TrackRun { track: Track::Audio, base_time: 0, samples: &frames }];
+let mut frag_buf = [0u8; 256];
+let frag_bytes = Fragment::new(1, &runs, AudioMode::Standard)?.write_into(&mut frag_buf)?;
+let parsed_frag = parse_fragment(frag_bytes)?;
+let traf = parsed_frag.track(Track::Audio as u32).unwrap();
+let trun = traf.truns().next().unwrap();
+let (sample, payload) = parsed_frag.sample_slices(traf, trun, None)?.next().unwrap();
+assert_eq!(sample.duration, Some(1024));
+assert_eq!(payload, &[1, 2, 3]);
+# Ok::<(), fmp4_kit::Error>(())
+```
 
 ## Checks
 
