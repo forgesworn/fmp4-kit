@@ -20,6 +20,7 @@ extern crate alloc;
 mod fragment;
 mod init;
 mod parts;
+pub mod read;
 mod write;
 
 pub use parts::Parts;
@@ -63,6 +64,12 @@ pub enum Error {
     /// The requested output storage could not be reserved.
     #[cfg(feature = "alloc")]
     Allocation,
+    /// Malformed ISO BMFF box or unsupported wire layout.
+    InvalidFormat,
+    /// Input ends before the declared box or field.
+    Truncated,
+    /// Input exceeds bounded parser limits.
+    LimitExceeded,
 }
 
 impl core::fmt::Display for Error {
@@ -77,6 +84,9 @@ impl core::fmt::Display for Error {
             Self::Capacity { required } => write!(f, "need {required} output bytes"),
             #[cfg(feature = "alloc")]
             Self::Allocation => f.write_str("cannot reserve output buffer"),
+            Self::InvalidFormat => f.write_str("malformed ISO BMFF box or unsupported layout"),
+            Self::Truncated => f.write_str("truncated ISO BMFF input"),
+            Self::LimitExceeded => f.write_str("input exceeds bounded parser limits"),
         }
     }
 }
