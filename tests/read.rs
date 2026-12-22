@@ -2,11 +2,13 @@
 
 use fmp4_kit::read::{
     MAX_AVCC_PARAM_SETS, MAX_BOX_DEPTH, MAX_BOXES_PER_CONTAINER, MAX_FRAGMENT_BYTES,
-    MAX_SAMPLES_PER_TRUN, MAX_TRACKS, MAX_TRAFS, MAX_TRUNS_PER_TRAF, TrackCodec, parse_fragment,
-    parse_fragment_prefix, parse_init, parse_init_prefix,
+    MAX_HVCC_ARRAYS, MAX_HVCC_NALUS_PER_ARRAY, MAX_SAMPLES_PER_TRUN, MAX_TRACKS, MAX_TRAFS,
+    MAX_TRUNS_PER_TRAF, TrackCodec, parse_fragment, parse_fragment_prefix, parse_init,
+    parse_init_prefix,
 };
 use fmp4_kit::{
-    Aac, AudioMode, Avc, Edit, Error, Fragment, Init, Presentation, Sample, Track, TrackRun,
+    Aac, AudioConfig, AudioMode, Av1, Avc, Edit, Error, Fragment, Hevc, HevcSampleEntry, Init,
+    Presentation, Sample, Track, TrackRun, VideoConfig,
 };
 
 const AVC: Avc<'static> = Avc {
@@ -493,4 +495,112 @@ fn rejects_invalid_dops_channels_and_oversized_init() {
         parse_init_prefix(&size_zero_cross),
         Err(Error::LimitExceeded)
     );
+}
+
+#[test]
+fn round_trip_and_bounds_for_hevc_and_av1() {
+    let hvcc = [
+        0x01, 0x01, 0x60, 0x00, 0x00, 0x00, 0x90, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1e, 0xf0, 0x00,
+        0xfc, 0xfd, 0xf8, 0xf8, 0x00, 0x00, 0x0f, 0x03, // header (23 bytes, 3 arrays)
+        0xa0, 0x00, 0x01, 0x00, 0x04, 0x40, 0x01, 0x0c, 0x01, // VPS
+        0xa1, 0x00, 0x01, 0x00, 0x04, 0x42, 0x01, 0x01, 0x01, // SPS
+        0xa2, 0x00, 0x01, 0x00, 0x04, 0x44, 0x01, 0xc1, 0x72, // PPS
+    ];
+    let av1c = [
+        0x81, 0x00, 0x0c, 0x00, 0x0a, 0x0a, 0x00, 0x00, 0x00, 0x03, 0xb4, 0xff, 0x70, 0x0b, 0xe0,
+        0x01,
+    ];
+    for entry in [HevcSampleEntry::Hvc1, HevcSampleEntry::Hev1] {
+        let init = Init::with_tracks(
+            Some(VideoConfig::Hevc(Hevc {
+                width: 1920,
+                height: 1080,
+                sample_entry: entry,
+                hvcc: &hvcc,
+            })),
+            Some(AudioConfig::Opus { channels: 2 }),
+            Presentation::Live,
+        )
+        .unwrap();
+        let bytes = encode_init(&init);
+        let parsed = parse_init(&bytes).unwrap();
+        let vt = parsed.track(1).unwrap();
+        assert_eq!((vt.width, vt.height), (1920, 1080));
+        let TrackCodec::Hevc(hcfg) = vt.codec else {
+            panic!("expected hevc");
+        };
+        let expected_cc = match entry {
+            HevcSampleEntry::Hvc1 => *b"hvc1",
+            HevcSampleEntry::Hev1 => *b"hev1",
+        };
+        assert_eq!(hcfg.sample_entry, expected_cc);
+        assert_eq!(hcfg.profile_idc, 1);
+        assert_eq!(hcfg.level_idc, 0x1e);
+        assert_eq!(hcfg.nal_length_size, 4);
+        assert_eq!(hcfg.vps, &[0x40, 0x01, 0x0c, 0x01]);
+        assert_eq!(hcfg.sps, &[0x42, 0x01, 0x01, 0x01]);
+        assert_eq!(hcfg.pps, &[0x44, 0x01, 0xc1, 0x72]);
+        assert_eq!(hcfg.raw, &hvcc);
+        assert!(matches!(
+            parsed.track(2).unwrap().codec,
+            TrackCodec::Opus(_)
+        ));
+    }
+
+    let aac = Aac::new(48_000, 2).unwrap();
+    let av1_init = Init::with_tracks(
+        Some(VideoConfig::Av1(Av1 {
+            width: 1280,
+            height: 720,
+            av1c: &av1c,
+        })),
+        Some(AudioConfig::Aac(aac)),
+        Presentation::Recording {
+            duration_ms: 42_000,
+        },
+    )
+    .unwrap();
+    let av1_bytes = encode_init(&av1_init);
+    let parsed_av1 = parse_init(&av1_bytes).unwrap();
+    assert_eq!(parsed_av1.mehd_duration, Some(42_000));
+    let TrackCodec::Av1(acfg) = parsed_av1.track(1).unwrap().codec else {
+        panic!("expected av1");
+    };
+    assert_eq!((acfg.width, acfg.height), (1280, 720));
+    assert_eq!((acfg.seq_profile, acfg.seq_level_idx_0), (0, 0));
+    assert_eq!(acfg.raw, &av1c);
+    assert_eq!(acfg.config_obus, &av1c[4..]);
+
+    // Refuses malformed hvcC / av1C configs.
+    assert_eq!(
+        Init::with_tracks(
+            Some(VideoConfig::Hevc(Hevc {
+                width: 1280,
+                height: 720,
+                sample_entry: HevcSampleEntry::Hvc1,
+                hvcc: &hvcc[..22],
+            })),
+            None,
+            Presentation::Live,
+        )
+        .unwrap_err(),
+        Error::Config
+    );
+    assert_eq!(
+        Init::with_tracks(
+            Some(VideoConfig::Av1(Av1 {
+                width: 1280,
+                height: 720,
+                av1c: &[0x80, 0, 0, 0, 0x0a],
+            })),
+            None,
+            Presentation::Live,
+        )
+        .unwrap_err(),
+        Error::Config
+    );
+    const {
+        assert!(MAX_HVCC_ARRAYS >= 3);
+        assert!(MAX_HVCC_NALUS_PER_ARRAY >= 1);
+    }
 }

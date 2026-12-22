@@ -28,7 +28,10 @@ pub use parts::Parts;
 #[cfg(feature = "alloc")]
 pub use fragment::mixed_header;
 pub use fragment::{AudioMode, Fragment, Sample, TrackRun};
-pub use init::{Aac, Avc, EDIT_TIMESCALE, Edit, Init, Presentation};
+pub use init::{
+    Aac, AudioConfig, Av1, Avc, EDIT_TIMESCALE, Edit, Hevc, HevcSampleEntry, Init, Presentation,
+    VideoConfig,
+};
 
 /// Fixed identifiers used in the initialisation segment and each fragment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

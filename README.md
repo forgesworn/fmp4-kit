@@ -1,7 +1,7 @@
 # fmp4-kit
 
-A standalone ForgeSworn library for writing fragmented MP4 from encoded H.264
-with AAC-LC or Opus audio. MIT © 2026 TheCryptoDonkey.
+A standalone ForgeSworn library for writing and reading fragmented MP4 from
+encoded H.264, HEVC or AV1 with AAC-LC or Opus audio. MIT © 2026 TheCryptoDonkey.
 
 The Rust crate uses `no_std`, forbids unsafe code and has no third-party
 dependencies, including build and test dependencies. Its default `alloc`
@@ -13,7 +13,9 @@ With Rust 1.94 or later, add the tagged source to your Cargo manifest.
 
 ```toml
 [dependencies]
-fmp4-kit = { git = "https://github.com/forgesworn/fmp4-kit.git", tag = "v0.2.0" }
+fmp4-kit = "0.3"
+# Or pin the tagged source release directly:
+# fmp4-kit = { git = "https://github.com/forgesworn/fmp4-kit.git", tag = "v0.3.0" }
 ```
 
 Set `default-features = false` in the dependency for caller-owned storage only.
@@ -131,6 +133,8 @@ on the sink and backpressure. Retained contiguous output still needs
 | Stream | Input and timing |
 | --- | --- |
 | AVC, track 1 | One SPS and one PPS, four-byte NAL lengths, 90 kHz, signed composition offsets |
+| HEVC, track 1 | `hvc1` or `hev1` with `hvcC` via `Init::with_tracks`, four-byte NAL lengths, 90 kHz |
+| AV1, track 1 | `av01` with `av1C` via `Init::with_tracks`, Temporal-Delimiter-stripped OBUs, 90 kHz |
 | AAC-LC, track 2 | Raw 1024-frame access units, mono or stereo, indexed rates from 7350 through 64000 Hz |
 | Indexed AAC pass-through | `Aac::from_indexed` preserves two-byte signalling for hosts with their own codec policy, including 88.2 and 96 kHz. The legacy sample entry saturates at 65535 Hz. The media clock stays exact. |
 | Live | AVC with optional AAC. For Sapflow audio-only HLS use the zero-duration recording header |

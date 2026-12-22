@@ -692,6 +692,7 @@ fn main() -> std::process::ExitCode {
         indexed_passthrough_keeps_media_clock_and_config,
         opus_headers_use_the_live_packet_clock_and_channel_mapping,
         odd_and_even_multi_sample_runs_preserve_wire_layout_and_trim,
+        hevc_and_av1_inits_round_trip,
     ];
     for check in checks {
         check();
@@ -851,4 +852,49 @@ fn odd_and_even_multi_sample_runs_preserve_wire_layout_and_trim() {
             assert_eq!(pk_fold, wire);
         }
     }
+}
+
+#[cfg_attr(test, test)]
+fn hevc_and_av1_inits_round_trip() {
+    use fmp4_kit::read::{TrackCodec, parse_init};
+
+    let hvcc = [
+        0x01, 0x01, 0x60, 0x00, 0x00, 0x00, 0x90, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1e, 0xf0, 0x00,
+        0xfc, 0xfd, 0xf8, 0xf8, 0x00, 0x00, 0x0f, 0x03, 0xa0, 0x00, 0x01, 0x00, 0x04, 0x40, 0x01,
+        0x0c, 0x01, 0xa1, 0x00, 0x01, 0x00, 0x04, 0x42, 0x01, 0x01, 0x01, 0xa2, 0x00, 0x01, 0x00,
+        0x04, 0x44, 0x01, 0xc1, 0x72,
+    ];
+    let av1c = [
+        0x81, 0x00, 0x0c, 0x00, 0x0a, 0x0a, 0x00, 0x00, 0x00, 0x03, 0xb4, 0xff, 0x70, 0x0b, 0xe0,
+        0x01,
+    ];
+    let mut buf = [0u8; 2048];
+    let hevc = Init::with_tracks(
+        Some(VideoConfig::Hevc(Hevc {
+            width: 1920,
+            height: 1080,
+            sample_entry: HevcSampleEntry::Hvc1,
+            hvcc: &hvcc,
+        })),
+        Some(AudioConfig::Opus { channels: 2 }),
+        Presentation::Live,
+    )
+    .unwrap();
+    let hb = hevc.write_into(&mut buf).unwrap();
+    let hp = parse_init(hb).unwrap();
+    assert!(matches!(hp.track(1).unwrap().codec, TrackCodec::Hevc(_)));
+
+    let av1 = Init::with_tracks(
+        Some(VideoConfig::Av1(Av1 {
+            width: 1280,
+            height: 720,
+            av1c: &av1c,
+        })),
+        None,
+        Presentation::Live,
+    )
+    .unwrap();
+    let ab = av1.write_into(&mut buf).unwrap();
+    let ap = parse_init(ab).unwrap();
+    assert!(matches!(ap.track(1).unwrap().codec, TrackCodec::Av1(_)));
 }
