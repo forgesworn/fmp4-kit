@@ -13,7 +13,9 @@ With Rust 1.94 or later, add the tagged source to your Cargo manifest.
 
 ```toml
 [dependencies]
-fmp4-kit = { git = "https://github.com/forgesworn/fmp4-kit.git", tag = "v0.2.0" }
+fmp4-kit = "0.3"
+# Or pin the tagged source release directly:
+# fmp4-kit = { git = "https://github.com/forgesworn/fmp4-kit.git", tag = "v0.3.0" }
 ```
 
 Set `default-features = false` in the dependency for caller-owned storage only.

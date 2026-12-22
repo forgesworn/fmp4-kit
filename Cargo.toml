@@ -7,7 +7,12 @@ rust-version = "1.94"
 description = "Bounded fragmented MP4 writing and zero-copy reading for live H.264, HEVC, AV1, AAC and Opus"
 license = "MIT"
 repository = "https://github.com/forgesworn/fmp4-kit"
-publish = false
+homepage = "https://github.com/forgesworn/fmp4-kit"
+readme = "README.md"
+keywords = ["fmp4", "mp4", "hls", "streaming", "no-std"]
+categories = ["multimedia::video", "multimedia::encoding", "no-std"]
+exclude = [".github/*", "scripts/*", "comparison/*"]
+publish = true
 
 [features]
 default = ["alloc"]
